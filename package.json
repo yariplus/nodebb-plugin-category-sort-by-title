@@ -17,6 +17,6 @@
     "alphabetically"
   ],
   "nbbpm": {
-    "compatibility": ">=1.10.0"
+    "compatibility": "^4.9.0"
   }
 }

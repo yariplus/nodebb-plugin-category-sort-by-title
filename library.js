@@ -1,209 +1,183 @@
 // Sort by Title
 
-let Categories  = require.main.require('./src/categories')
-let User        = require.main.require('./src/user')
-let Topics      = require.main.require('./src/topics')
-let SocketAdmin = require.main.require('./src/socket.io/admin')
-let db          = require.main.require('./src/database')
+const Categories   = require.main.require('./src/categories')
+const Topics       = require.main.require('./src/topics')
+const SocketAdmin  = require.main.require('./src/socket.io/admin')
+const db           = require.main.require('./src/database')
+const routeHelpers = require.main.require('./src/routes/helpers')
+const meta         = require.main.require('./src/meta')
+const batch        = require.main.require('./src/batch')
 
-let async   = require.main.require('async')
-let winston = require.main.require('winston')
-let nconf   = require.main.require('nconf')
-let _       = require.main.require('lodash')
+const winston = require.main.require('winston')
+const nconf   = require.main.require('nconf')
 
-let utils = require.main.require('./public/src/utils')
+// Bump to have every forum re-index its topics on the next start.
+const INDEX_VERSION = '2.0.0'
 
-let version = '1.6.0'
+const SORTS = { a_z: 'A-Z', z_a: 'Z-A' }
 
-exports.init = ({app, router, middleware}) => new Promise(next => {
-  winston.info('[sort-by-title] Loading sort by title...')
+// Each category has a sorted set `cid:<cid>:tids:lex` whose members are
+// `<title slug>:<tid>`, all with score 0, so that a lexical range query
+// returns the topics in title order.
+const lexSet = cid => `cid:${cid}:tids:lex`
+const lexMember = ({ slug, tid }) => `${String(slug).split('/').slice(1).join('/')}:${tid}`
+const tidOfMember = member => member.slice(member.lastIndexOf(':') + 1)
 
-  const renderAdmin = (req, res) => res.render('admin/plugins/category-sort-by-title', {})
-  router.get('/admin/plugins/category-sort-by-title', middleware.admin.buildHeader, renderAdmin)
-  router.get('/api/admin/plugins/category-sort-by-title', renderAdmin)
-
-  SocketAdmin.sortbytitle = {}
-  SocketAdmin.sortbytitle.reindex = (socket, data, next) => reindex(next)
-
-  next()
-
-  if (!(nconf.get('isPrimary') === 'true' && !nconf.get('jobsDisabled'))) return
-
-  db.get('sortbytitle', function (err, ver) {
-    if (err) return
-    if (ver === version) return
-
-    reindex()
-  })
-})
-
-exports.buildTopicsSortedSet = ({set, data}) => new Promise(next => {
-  const { sort, cid } = data
-
-  if (sort === 'a_z' || sort === 'z_a') set = `cid:${cid}:tids:lex`
-
-  return next({set, data})
-})
-
-exports.getSortedSetRangeDirection = ({sort, direction}) => new Promise(next => {
-  if (sort === 'z_a') {
-    direction = 'rev'
-    let method = 'getSortedSetRevRangeByLex'
-    let min = '+'
-    let max = '-'
-  } else if (sort === 'a_z') {
-    direction = 'lex'
-    let method = 'getSortedSetRangeByLex'
-    let min = '-'
-    let max = '+'
-  }
-  return next({sort, direction})
-})
-
-exports.getTopicIds = async ({ tids, data, pinnedTids: pinnedTidsOnPage, allPinnedTids: pinnedTids, totalPinnedCount, normalTidsToGet }) => {
-  return new Promise(async next => {
-
-    const [set, direction] = await Promise.all([
-      Categories.buildTopicsSortedSet(data),
-      Categories.getSortedSetRangeDirection(data.sort),
-    ])
-
-    const pinnedCountOnPage = pinnedTidsOnPage.length
-    const topicsPerPage = data.stop - data.start + 1
-    const normalTidsToGet = Math.max(0, topicsPerPage - pinnedCountOnPage)
-
-    if (!normalTidsToGet && data.stop !== -1) return pinnedTidsOnPage
-
-    let start = data.start
-
-    if (start > 0 && totalPinnedCount) {
-      start -= totalPinnedCount - pinnedCountOnPage
-    }
-
-    const stop = data.stop === -1 ? data.stop : start + normalTidsToGet - 1
-
-    let normalTids = []
-    let keys = []
-
-    const reverse = direction === 'highest-to-lowest';
-    if (Array.isArray(set)) {
-      const weights = set.map((s, index) => (index ? 0 : 1))
-      normalTids = await db[reverse ? 'getSortedSetRevIntersect' : 'getSortedSetIntersect']({ sets: set, start: start, stop: stop, weights: weights })
-    } else {
-      if (data.sort === 'z_a') {
-        let keys = await db['getSortedSetRevRangeByLex'](set, '+', '-', start, stop)
-        keys.forEach(key => {
-          tid = key.split(':')
-          tid = tid[tid.length - 1]
-          normalTids.push(tid)
-        })
-      } else if (data.sort === 'a_z') {
-        keys = await db['getSortedSetRangeByLex'](set, '-', '+', start, stop)
-        keys.forEach(key => {
-          tid = key.split(':')
-          tid = tid[tid.length - 1]
-          normalTids.push(tid)
-        })
-      } else {
-        normalTids = await db[reverse ? 'getSortedSetRevRange' : 'getSortedSetRange'](set, start, stop)
-      }
-    }
-
-    normalTids = normalTids.filter(tid => !pinnedTids.includes(tid))
-
-    const purgedTids = await db.isSetMembers('sortbytitle:purged', normalTids)
-    for (let i = 0; i < keys.length; i++) {
-      if (purgedTids[i]) {
-        db.sortedSetRemove(set, keys[i])
-        db.setRemove('sortbytitle:purged', normalTids[i])
-      }
-    }
-
-    return next({ tids: pinnedTidsOnPage.concat(normalTids), data, pinnedTids: pinnedTidsOnPage, allPinnedTids: pinnedTids, totalPinnedCount, normalTidsToGet })
-  })
+// NodeBB only accepts its own sort names in `data.sort` and replaces anything
+// else with the forum default, so the requested sort is read from the query.
+const titleSort = (data) => {
+  const sort = (data && data.query && data.query.sort) || (data && data.sort)
+  return Object.hasOwn(SORTS, sort) ? sort : null
 }
 
-function reindex(next) {
-  next = next || (() => {})
+exports.init = async ({ router }) => {
+  routeHelpers.setupAdminPageRoute(router, '/admin/plugins/category-sort-by-title', (req, res) => {
+    res.render('admin/plugins/category-sort-by-title', { title: 'Category Sort by Title' })
+  })
 
+  // The category page replaces a sort it does not know with the forum's default
+  // sort, and fails when none has ever been saved. Give it the default NodeBB
+  // uses everywhere else.
+  if (!meta.config.categoryTopicSort) meta.config.categoryTopicSort = 'recently_replied'
+
+  SocketAdmin.sortbytitle = {
+    reindex: async () => reindex(),
+  }
+
+  if (!nconf.get('runJobs')) return
+
+  // Not awaited, a large forum should not have to wait for this to start.
+  db.get('sortbytitle').then((version) => {
+    if (version !== INDEX_VERSION) return reindex()
+  }).catch(err => winston.error(`[sort-by-title] ${err.stack}`))
+}
+
+exports.buildTopicsSortedSet = async (hookData) => {
+  // With a tag or author filter NodeBB intersects several sets by score, which
+  // the title index cannot take part in, so those lists keep their usual order.
+  if (titleSort(hookData.data) && !Array.isArray(hookData.set)) {
+    hookData.set = lexSet(hookData.data.cid)
+  }
+
+  return hookData
+}
+
+// NodeBB hands the whole lookup of a page of topic ids to this hook as soon as
+// a plugin listens to it, so the other sorts are answered here too, the same
+// way Categories.getTopicIds does.
+exports.getTopicIds = async (hookData) => {
+  const { data, pinnedTids: pinnedTidsOnPage, allPinnedTids, totalPinnedCount, normalTidsToGet } = hookData
+
+  const set = await Categories.buildTopicsSortedSet(data)
+  const sort = titleSort(data)
+
+  let start = data.start
+  if (start > 0 && totalPinnedCount) {
+    start -= totalPinnedCount - pinnedTidsOnPage.length
+  }
+  const stop = data.stop === -1 ? data.stop : start + normalTidsToGet - 1
+
+  let normalTids
+  if (Array.isArray(set)) {
+    const weights = set.map((s, index) => (index ? 0 : 1))
+    normalTids = await db.getSortedSetRevIntersect({ sets: set, start, stop, weights })
+  } else if (sort && set === lexSet(data.cid)) {
+    const count = stop === -1 ? -1 : stop - start + 1
+    const members = sort === 'z_a' ?
+      await db.getSortedSetRevRangeByLex(set, '+', '-', start, count) :
+      await db.getSortedSetRangeByLex(set, '-', '+', start, count)
+    normalTids = members.map(tidOfMember)
+  } else {
+    normalTids = await db.getSortedSetRevRange(set, start, stop)
+  }
+
+  const pinned = new Set(allPinnedTids.map(String))
+  normalTids = normalTids.filter(tid => !pinned.has(String(tid)))
+
+  hookData.tids = pinnedTidsOnPage.concat(normalTids)
+  return hookData
+}
+
+// Show the title sort as the selected one in the category's sort menu.
+exports.categoryBuild = async (hookData) => {
+  const sort = titleSort({ query: hookData.req && hookData.req.query })
+
+  if (sort && hookData.templateData) {
+    hookData.templateData.sortOption = sort
+    hookData.templateData.sortOptionLabel = SORTS[sort]
+  }
+
+  return hookData
+}
+
+async function reindex () {
   winston.info('[sort-by-title] Re-indexing topics...')
 
-  async.waterfall([
-    async.apply(db.getSortedSetRange, 'categories:cid', 0, -1),
-    function (cids, next) {
-      let keys = cids.map(function (cid) { return 'cid:' + cid + ':tids:lex' })
+  const cids = await db.getSortedSetRange('categories:cid', 0, -1)
+  await db.deleteAll(cids.map(lexSet))
 
-      db.deleteAll(keys, next)
-    },
-    async.apply(db.getSortedSetRange, 'topics:tid', 0, -1),
-    function (tids, next) {
-      Topics.getTopicsFields(tids, ['tid', 'cid', 'slug'], next)
-    },
-    function (topics, next) {
-      async.each(topics, function (topic, next) {
-        db.sortedSetAdd('cid:' + topic.cid + ':tids:lex', 0, topic.slug.split('/')[1] + ':' + topic.tid, next)
-      }, next)
-    },
-    async.apply(db.set, 'sortbytitle', version),
-    async.apply(db.delete, 'sortbytitle:purged')
-  ], (err) => {
-    next(err)
-    if (err) {
-      winston.error(err)
-    } else {
-      winston.info('[sort-by-title] Finished re-indexing topics.')
-    }
-  })
+  await batch.processSortedSet('topics:tid', async (tids) => {
+    const topics = await Topics.getTopicsFields(tids, ['tid', 'cid', 'slug'])
+
+    await Promise.all(topics
+      .filter(topic => topic && topic.cid && topic.slug)
+      .map(topic => db.sortedSetAdd(lexSet(topic.cid), 0, lexMember(topic))))
+  }, { batch: 500 })
+
+  await db.set('sortbytitle', INDEX_VERSION)
+  // Left over from versions before 2.0.0.
+  await db.delete('sortbytitle:purged')
+
+  winston.info('[sort-by-title] Finished re-indexing topics.')
 }
 
-exports.topicEdit = function (data, next) {
-  let topic = data.topic
-  let {slug, tid, cid} = topic
+// Fired for every new topic, including forks and topics from other servers.
+exports.topicSave = async ({ topic }) => {
+  if (!topic || !topic.slug) return
+
+  await db.sortedSetAdd(lexSet(topic.cid), 0, lexMember(topic))
+}
+
+// Fired before an edited topic is saved, while the old slug can still be read.
+exports.topicEdit = async (hookData) => {
+  const { tid, slug } = hookData.topic
 
   if (slug) {
-    Topics.getTopicField(tid, 'slug', (err, oldSlug) => {
-      if (err) return
+    const old = await Topics.getTopicFields(tid, ['tid', 'cid', 'slug'])
 
-      db.sortedSetRemove(`cid:${cid}:tids:lex`, `${oldSlug.split('/')[1]}:${tid}`)
-      db.sortedSetAdd(`cid:${cid}:tids:lex`, 0, `${slug.split('/')[1]}:${tid}`)
-    })
+    if (old.slug && old.slug !== slug) {
+      await db.sortedSetRemove(lexSet(old.cid), lexMember(old))
+      await db.sortedSetAdd(lexSet(old.cid), 0, lexMember({ slug, tid }))
+    }
   }
 
-  next(null, data)
+  return hookData
 }
 
-exports.topicPost = function (data) {
-  let topic = data.topic
-
-  db.sortedSetAdd('cid:' + topic.cid + ':tids:lex', 0, topic.slug.split('/')[1] + ':' + topic.tid)
+exports.topicsPurge = async ({ topics }) => {
+  await Promise.all((topics || [])
+    .filter(topic => topic && topic.slug)
+    .map(topic => db.sortedSetRemove(lexSet(topic.cid), lexMember(topic))))
 }
 
-exports.topicPurge = function (data) {
-  let tid = data.topic.tid
+exports.topicMove = async ({ tid, fromCid, toCid }) => {
+  const slug = await Topics.getTopicField(tid, 'slug')
+  if (!slug) return
 
-  db.setAdd('sortbytitle:purged', tid)
+  await db.sortedSetRemove(lexSet(fromCid), lexMember({ slug, tid }))
+  await db.sortedSetAdd(lexSet(toCid), 0, lexMember({ slug, tid }))
 }
 
-exports.topicMove = function (topic) {
-  Topics.getTopicField(topic.tid, 'slug', function (err, slug) {
-    db.sortedSetRemove('cid:' + topic.fromCid + ':tids:lex', slug.split('/')[1] + ':' + topic.tid)
-    db.sortedSetAdd('cid:' + topic.toCid + ':tids:lex', 0, slug.split('/')[1] + ':' + topic.tid)
-  })
+exports.categoryDelete = async ({ cid }) => {
+  await db.delete(lexSet(cid))
 }
 
-exports.categoryDelete = function (data) {
-  let cid = data.cid
-
-  db.delete('cid:' + cid + ':tids:lex')
-}
-
-exports.adminBuild = (header, next) => {
+exports.adminBuild = async (header) => {
   header.plugins.push({
-    route : '/plugins/category-sort-by-title',
-    icon  : 'fa-sort-alpha-asc',
-    name  : 'Category Sort by Title',
+    route: '/plugins/category-sort-by-title',
+    icon: 'fa-arrow-down-a-z',
+    name: 'Category Sort by Title',
   })
 
-  next(null, header)
+  return header
 }
-
