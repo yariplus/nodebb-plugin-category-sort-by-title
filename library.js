@@ -82,11 +82,7 @@ exports.getTopicIds = async (hookData) => {
     const weights = set.map((s, index) => (index ? 0 : 1))
     normalTids = await db.getSortedSetRevIntersect({ sets: set, start, stop, weights })
   } else if (sort && set === lexSet(data.cid)) {
-    const count = stop === -1 ? -1 : stop - start + 1
-    const members = sort === 'z_a' ?
-      await db.getSortedSetRevRangeByLex(set, '+', '-', start, count) :
-      await db.getSortedSetRangeByLex(set, '-', '+', start, count)
-    normalTids = members.map(tidOfMember)
+    normalTids = await getTitleSortedTids(data.cid, sort, start, stop, allPinnedTids)
   } else {
     normalTids = await db.getSortedSetRevRange(set, start, stop)
   }
@@ -96,6 +92,55 @@ exports.getTopicIds = async (hookData) => {
 
   hookData.tids = pinnedTidsOnPage.concat(normalTids)
   return hookData
+}
+
+// The tids at positions `start` to `stop` of a category's topics in title
+// order, not counting its pinned topics.
+//
+// The index holds pinned topics too, since NodeBB can pin and unpin without
+// telling plugins. They are shown at the top of the first page, so here they
+// are stepped over: without that, every page that a pinned topic falls on by
+// its title would come up one topic short.
+async function getTitleSortedTids (cid, sort, start, stop, pinnedTids) {
+  const set = lexSet(cid)
+  const reverse = sort === 'z_a'
+  const range = (from, count) => (reverse ?
+    db.getSortedSetRevRangeByLex(set, '+', '-', from, count) :
+    db.getSortedSetRangeByLex(set, '-', '+', from, count))
+
+  let pinnedMembers = []
+  if (pinnedTids.length) {
+    const pinned = await Topics.getTopicsFields(pinnedTids, ['tid', 'slug'])
+    pinnedMembers = pinned.filter(topic => topic && topic.slug).map(lexMember)
+  }
+
+  if (!pinnedMembers.length) {
+    const members = await range(start, stop === -1 ? -1 : stop - start + 1)
+    return members.map(tidOfMember)
+  }
+
+  // Positions of the pinned topics in the order being shown: how many topics
+  // come before each. A pinned topic that is not in the index has no position.
+  const isIndexed = await db.isSortedSetMembers(set, pinnedMembers)
+  pinnedMembers = pinnedMembers.filter((member, index) => isIndexed[index])
+  const ranks = await Promise.all(pinnedMembers.map(member => (reverse ?
+    db.sortedSetLexCount(set, `(${member}`, '+') :
+    db.sortedSetLexCount(set, '-', `(${member}`))))
+  ranks.sort((a, b) => a - b)
+
+  // Move the start past every pinned topic that comes before it.
+  let from = start
+  ranks.forEach((rank) => {
+    if (rank <= from) from += 1
+  })
+
+  // Enough to still fill the page once the pinned topics on it are left out.
+  const count = stop === -1 ? -1 : stop - start + 1
+  const members = await range(from, count === -1 ? -1 : count + pinnedMembers.length)
+  const isPinned = new Set(pinnedMembers)
+  const normal = members.filter(member => !isPinned.has(member))
+
+  return (count === -1 ? normal : normal.slice(0, count)).map(tidOfMember)
 }
 
 // Show the title sort as the selected one in the category's sort menu.
