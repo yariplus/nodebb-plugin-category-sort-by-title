@@ -5,8 +5,8 @@ $(window).on('action:ajaxify.end', function () {
 
   if (!ajaxify.data || ajaxify.data.template.name !== 'category') return
 
-  // A tag or author filter keeps NodeBB's default order, so the title sorts
-  // would do nothing there.
+  // Tag and author filters always use NodeBB's default order, so the title
+  // sorts wouldn't do anything there.
   const params = utils.params()
   if (params.tag || params.author) return
 
