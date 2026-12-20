@@ -17,7 +17,7 @@ Views filtered by a tag or an author keep NodeBB's default order.
 
 ## Index
 
-Each category keeps its topics in a title index, crossposted and fediverse topics included. It is updated when a topic is created, renamed, moved, pinned, unpinned or purged, and it catches up by itself with changes NodeBB makes without telling plugins, such as crossposts and pins that expire.
+Each category keeps its topics in a title index, crossposted and fediverse topics included. It is updated when a topic is created, renamed, moved, pinned, unpinned or purged, and it also picks up changes NodeBB makes without telling plugins, like crossposts and expiring pins.
 
 The index is built the first time the plugin starts, and again after an upgrade that changes it. If the order ever looks wrong, rebuild it with the **Re-index Topics** button under **Plugins > Category Sort by Title** in the ACP.
 

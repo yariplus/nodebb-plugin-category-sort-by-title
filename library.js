@@ -91,8 +91,8 @@ exports.init = async ({ router }) => {
 
   if (!nconf.get('runJobs')) return
 
-  // Not awaited, a large forum should not have to wait for this to start.
-  // The old index keeps working until it is done.
+  // Don't await this, so big forums can start right away. The old index
+  // still works in the meantime.
   db.get('sortbytitle').then((version) => {
     if (version !== INDEX_VERSION) return reindex()
   }).catch(logError)
@@ -108,9 +108,9 @@ exports.buildTopicsSortedSet = async (hookData) => {
   return hookData
 }
 
-// NodeBB hands the whole lookup of a page of topic ids to this hook as soon as
-// a plugin listens to it, so the other sorts are answered here too, the same
-// way Categories.getTopicIds does.
+// Once any plugin listens to this hook, NodeBB leaves the whole topic id lookup
+// to it, so the other sorts are handled here too, copying what
+// Categories.getTopicIds does.
 exports.getTopicIds = async (hookData) => {
   const { data, pinnedTids: pinnedTidsOnPage, allPinnedTids, totalPinnedCount, normalTidsToGet } = hookData
 
@@ -144,11 +144,10 @@ exports.getTopicIds = async (hookData) => {
 // title order. The index holds the same topics as `cid:<cid>:tids`, so these
 // positions line up with NodeBB's own paging.
 //
-// NodeBB shows every tid this returns without checking it again, so a tid is
-// only returned while `cid:<cid>:tids` still lists it. The counts alone can
-// match while the index is out of date (a crosspost removed while another
-// topic went live), and a stale member could be a topic that has since left
-// for a category the reader cannot see.
+// NodeBB doesn't re-check the tids we return, so only return ones that
+// `cid:<cid>:tids` still lists. Matching counts don't prove the index is
+// current (e.g. a crosspost was removed while another topic went live), and a
+// stale tid might now be in a category the reader isn't allowed to see.
 async function getTitleSortedTids (cid, sort, start, stop) {
   await ensureInSync(cid)
 
@@ -175,10 +174,9 @@ function readTitleRange (cid, sort, start, stop) {
     db.getSortedSetRangeByLex(set, '-', '+', start, count)
 }
 
-// Some changes reach a category without a hook a plugin can listen to:
-// crossposts, pins that expire, scheduled topics that go live. They all change
-// how many topics `cid:<cid>:tids` holds, so the index is brought in line
-// whenever the two counts differ.
+// Some changes happen without any plugin hook firing: crossposts, pins
+// expiring, scheduled topics going live. Each of them changes the size of
+// `cid:<cid>:tids`, so we resync the index whenever the two counts differ.
 const syncing = new Map()
 
 async function ensureInSync (cid) {
@@ -188,7 +186,7 @@ async function ensureInSync (cid) {
   await reconcileOnce(cid)
 }
 
-// One reconcile per category at a time, however many requests ask for it.
+// Run at most one reconcile per category, even if lots of requests want one.
 async function reconcileOnce (cid) {
   const key = String(cid)
   if (!syncing.has(key)) {
@@ -197,9 +195,9 @@ async function reconcileOnce (cid) {
   await syncing.get(key)
 }
 
-// A title can change without a hook too (remote topics with a generated title
-// are renamed by ActivityPub updates). The page that was just read is checked
-// against the current titles, and fixed for the next request.
+// Titles can also change without a hook (ActivityPub updates rename remote
+// topics that had a generated title). Check the page we just read against the
+// current titles and fix any that changed, ready for the next request.
 async function healTitles (cid, members) {
   if (!members.length) return
 
@@ -334,9 +332,9 @@ let reindexing = null
 const LOCK_KEY = 'sortbytitle:lock'
 const LOCK_TIMEOUT = 60 * 60 * 1000
 
-// Only one re-index at a time: `reindexing` guards this process, and a lock
-// in the database guards the others. A lock older than an hour is taken to
-// belong to a process that died.
+// Only one re-index at a time. `reindexing` covers this process and a lock in
+// the database covers any others. A lock over an hour old is assumed to be
+// from a process that crashed.
 async function reindex () {
   if (reindexing) throw new Error('[[category-sort-by-title:admin.reindex-running]]')
 
@@ -365,8 +363,8 @@ async function acquireLock (retry = true) {
 
   const startedAt = parseInt(await db.getObjectField(LOCK_KEY, 'startedAt'), 10)
   if (!startedAt) {
-    // Taken a moment ago by another process, or by one that died before it
-    // could say when: either way it times out an hour from now.
+    // Another process just took the lock, or crashed before recording the
+    // time. Start the clock now so it expires in an hour either way.
     await db.setObjectField(LOCK_KEY, 'startedAt', Date.now())
   } else if (retry && Date.now() - startedAt > LOCK_TIMEOUT) {
     winston.warn('[sort-by-title] Taking over a re-index lock that is over an hour old.')
@@ -381,8 +379,8 @@ async function runReindex () {
   const started = Date.now()
   winston.info('[sort-by-title] Re-indexing topics...')
 
-  // Every category that lists a topic, local or remote, crossposts included,
-  // and every index left over from a category that is gone.
+  // All categories that list topics (local, remote and crossposted), plus any
+  // leftover indexes from deleted categories.
   const cids = new Set((await db.getSortedSetRange('categories:cid', 0, -1)).map(String))
 
   const lexKeys = await db.scan({ match: 'cid:*:tids:lex' })
