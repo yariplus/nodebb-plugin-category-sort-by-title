@@ -29,7 +29,7 @@ const privileges = globalThis.nodebb.require('./src/privileges')
 const pluginJson = require('../plugin.json')
 const library = require('../library')
 
-const { sortKey, lexMember, tidOfMember, reindex, lexSet } = library._internals
+const { sortKey, lexMember, deletedMember, tidOfMember, reindex, lexSet } = library._internals
 
 describe('nodebb-plugin-category-sort-by-title', () => {
   let adminUid
@@ -95,6 +95,7 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       assert.strictEqual(tidOfMember(lexMember('', 7)), '7')
       assert.strictEqual(tidOfMember(lexMember('x', 'a0b1-uuid')), 'a0b1-uuid')
       assert.strictEqual(tidOfMember(lexMember('some: title', 42)), '42')
+      assert.strictEqual(tidOfMember(deletedMember(42)), '42')
     })
   })
 
@@ -213,6 +214,80 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     })
   })
 
+  describe('deleted topics', () => {
+    // Readers without view_deleted see a deleted topic without its title, so
+    // its place in the list must not depend on that title.
+    let cid
+    const tids = {}
+
+    // NodeBB fires the delete and restore hooks without waiting for them.
+    const toggle = async (method, tid) => {
+      await topics.tools[method](tid, adminUid)
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+
+    before(async () => {
+      cid = await createCategory('Deleted')
+      for (const title of ['Apple', 'Mango', 'Hidden plans', 'Zucchini']) {
+        tids[title] = String(await post(cid, title))
+      }
+    })
+
+    it('lists a deleted topic last in both orders, and back in place once restored', async () => {
+      await toggle('delete', tids['Hidden plans'])
+
+      assert.deepStrictEqual(await list(cid, 'a_z'), [tids.Apple, tids.Mango, tids.Zucchini, tids['Hidden plans']])
+      assert.deepStrictEqual(await list(cid, 'z_a'), [tids.Zucchini, tids.Mango, tids.Apple, tids['Hidden plans']])
+      for (const perPage of [1, 2, 3]) {
+        assert.deepStrictEqual(await list(cid, 'z_a', { perPage }), [tids.Zucchini, tids.Mango, tids.Apple, tids['Hidden plans']], `perPage ${perPage}`)
+      }
+
+      await toggle('restore', tids['Hidden plans'])
+      assert.deepStrictEqual(await list(cid, 'a_z'), [tids.Apple, tids['Hidden plans'], tids.Mango, tids.Zucchini])
+    })
+
+    it('keeps a deleted topic last when it is renamed', async () => {
+      await toggle('delete', tids.Mango)
+      const mainPid = await topics.getTopicField(tids.Mango, 'mainPid')
+      await posts.edit({ pid: mainPid, uid: adminUid, title: 'Aaa renamed', content: 'Some content here' })
+
+      assert.deepStrictEqual((await list(cid, 'a_z')).pop(), tids.Mango)
+      await toggle('restore', tids.Mango)
+      assert.deepStrictEqual((await list(cid, 'a_z'))[0], tids.Mango)
+    })
+
+    it('never shows a topic deleted without a hook at its title\'s place', async () => {
+      // Merges delete topics this way.
+      await topics.delete(tids.Apple, adminUid)
+
+      for (const perPage of [1, 2, 3, 4]) {
+        const tidsOnFirstPage = await categories.getTopicIds({
+          cid, uid: userUid, start: 0, stop: perPage - 1, sort: 'a_z', query: { sort: 'a_z' },
+        })
+        assert.ok(!tidsOnFirstPage.map(String).includes(tids.Apple) || perPage === 4, `perPage ${perPage}`)
+      }
+      assert.deepStrictEqual((await list(cid, 'a_z')).pop(), tids.Apple)
+      await topics.restore(tids.Apple)
+    })
+
+    it('drops a deleted topic when it is purged', async () => {
+      await toggle('delete', tids.Zucchini)
+      await topics.purgePostsAndTopic(tids.Zucchini, adminUid)
+      await new Promise(resolve => setTimeout(resolve, 100))
+      assert.ok(!(await db.getSortedSetRange(lexSet(cid), 0, -1)).some(member => tidOfMember(member) === tids.Zucchini))
+    })
+
+    it('is indexed apart from the titles on a re-index', async () => {
+      await toggle('delete', tids['Hidden plans'])
+      await db.delete(lexSet(cid))
+      await reindex()
+
+      const members = await db.getSortedSetRange(lexSet(cid), 0, -1)
+      assert.ok(members.includes(deletedMember(tids['Hidden plans'])))
+      assert.ok(!members.includes(lexMember('Hidden plans', tids['Hidden plans'])))
+    })
+  })
+
   describe('scheduled topics', () => {
     it('are not listed for users who cannot see them', async () => {
       const cid = await createCategory('Scheduled')
@@ -240,7 +315,7 @@ describe('nodebb-plugin-category-sort-by-title', () => {
 
       assert.deepStrictEqual(await db.getSortedSetRange(lexSet(cid), 0, -1), [lexMember('Only topic', tid)])
       assert.strictEqual(await db.exists(lexSet(424242)), false)
-      assert.strictEqual(await db.get('sortbytitle'), '3.0.0')
+      assert.strictEqual(await db.get('sortbytitle'), '3.0.1')
     })
 
     it('refuses to run twice at once', async () => {

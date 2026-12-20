@@ -17,7 +17,7 @@ const nconf     = nbbRequire('nconf')
 const validator = nbbRequire('validator')
 
 // Bump to have every forum re-index its topics on the next start.
-const INDEX_VERSION = '3.0.0'
+const INDEX_VERSION = '3.0.1'
 
 const SORTS = { a_z: '[[category-sort-by-title:a-z]]', z_a: '[[category-sort-by-title:z-a]]' }
 
@@ -47,6 +47,17 @@ const sortKey = title => validator.unescape(String(title || ''))
   .slice(0, MAX_KEY_LENGTH)
 
 const lexMember = (title, tid) => `${Buffer.from(sortKey(title), 'utf8').toString('hex')}00${tid}`
+
+// Most readers see a deleted topic without its title, so its place in the list
+// must not depend on the title: anyone able to rename a topic of their own
+// could otherwise find the hidden title a letter at a time. Deleted topics are
+// indexed under `ff` instead, which sorts after every title (UTF-8 never has an
+// ff byte), and are listed last in both orders.
+const DELETED_KEY = 'ff'
+const deletedMember = tid => `${DELETED_KEY}00${tid}`
+
+// The member a topic should have, from its `title` and `deleted` fields.
+const memberOf = (topic, tid) => (topic && topic.deleted ? deletedMember(tid) : lexMember(topic && topic.title, tid))
 
 // Members written before 3.0.0 were `<slug>:<tid>`. They are replaced on the
 // first start, but until then they should still give the right tid.
@@ -144,34 +155,82 @@ exports.getTopicIds = async (hookData) => {
 // title order. The index holds the same topics as `cid:<cid>:tids`, so these
 // positions line up with NodeBB's own paging.
 //
-// NodeBB doesn't re-check the tids we return, so only return ones that
-// `cid:<cid>:tids` still lists. Matching counts don't prove the index is
-// current (e.g. a crosspost was removed while another topic went live), and a
-// stale tid might now be in a category the reader isn't allowed to see.
+// NodeBB doesn't re-check the tids we return, so each member read is checked
+// against `cid:<cid>:tids` and the topic's current title and deleted state.
+// Matching counts don't prove the index is current: a crosspost may have been
+// removed while another topic went live, a title may have changed without a
+// hook. A stale tid might now be in a category the reader isn't allowed to
+// see, and a stale place in the list could give away a deleted topic's title.
+// Stale members are fixed and the range read again; whatever is still stale
+// then is left out.
 async function getTitleSortedTids (cid, sort, start, stop) {
   await ensureInSync(cid)
 
   let members = await readTitleRange(cid, sort, start, stop)
-  let listed = await db.isSortedSetMembers(`cid:${cid}:tids`, members.map(tidOfMember))
+  let checks = await checkMembers(cid, members)
 
-  if (listed.includes(false)) {
-    await reconcileOnce(cid)
+  if (checks.some(check => check !== true)) {
+    await repairMembers(cid, members, checks)
+    // Removing members can leave the counts apart.
+    await ensureInSync(cid)
     members = await readTitleRange(cid, sort, start, stop)
-    listed = await db.isSortedSetMembers(`cid:${cid}:tids`, members.map(tidOfMember))
+    checks = await checkMembers(cid, members)
   }
 
-  members = members.filter((member, index) => listed[index])
-  healTitles(cid, members).catch(logError)
-
-  return members.map(tidOfMember)
+  return members.filter((member, index) => checks[index] === true).map(tidOfMember)
 }
 
-function readTitleRange (cid, sort, start, stop) {
+// A-Z reads the index forwards, so deleted topics come last. Z-A reads the
+// titled members backwards, then the deleted ones.
+async function readTitleRange (cid, sort, start, stop) {
   const set = lexSet(cid)
   const count = stop === -1 ? -1 : stop - start + 1
-  return sort === 'z_a' ?
-    db.getSortedSetRevRangeByLex(set, '+', '-', start, count) :
-    db.getSortedSetRangeByLex(set, '-', '+', start, count)
+  if (sort !== 'z_a') return db.getSortedSetRangeByLex(set, '-', '+', start, count)
+
+  const titled = await db.sortedSetLexCount(set, '-', `(${DELETED_KEY}`)
+  const members = start < titled ?
+    await db.getSortedSetRevRangeByLex(set, `(${DELETED_KEY}`, '-', start, count) :
+    []
+
+  if (count === -1 || members.length < count) {
+    const rest = count === -1 ? -1 : count - members.length
+    members.push(...await db.getSortedSetRangeByLex(set, `[${DELETED_KEY}`, '+', Math.max(0, start - titled), rest))
+  }
+  return members
+}
+
+// For each member: true if it is right, otherwise the member its topic should
+// have now, or null if the category no longer lists the topic.
+async function checkMembers (cid, members) {
+  if (!members.length) return []
+
+  const tids = members.map(tidOfMember)
+  const [listed, topics] = await Promise.all([
+    db.isSortedSetMembers(`cid:${cid}:tids`, tids),
+    Topics.getTopicsFields(tids, ['tid', 'title', 'deleted']),
+  ])
+
+  return members.map((member, index) => {
+    const topic = topics[index]
+    if (!listed[index] || !topic || !topic.tid) return null
+
+    const wanted = memberOf(topic, tids[index])
+    return member === wanted || wanted
+  })
+}
+
+async function repairMembers (cid, members, checks) {
+  const set = lexSet(cid)
+  const stale = members.filter((member, index) => checks[index] !== true)
+  const wanted = checks.filter(check => typeof check === 'string')
+
+  await db.sortedSetRemove(set, stale)
+  if (!wanted.length) return
+
+  // Only if it is still listed there; it may have moved since it was read.
+  const listed = await db.isSortedSetMembers(`cid:${cid}:tids`, wanted.map(tidOfMember))
+  const add = wanted.filter((member, index) => listed[index])
+  if (add.length) await db.sortedSetAdd(set, add.map(() => 0), add)
 }
 
 // Some changes happen without any plugin hook firing: crossposts, pins
@@ -195,41 +254,10 @@ async function reconcileOnce (cid) {
   await syncing.get(key)
 }
 
-// Titles can also change without a hook (ActivityPub updates rename remote
-// topics that had a generated title). Check the page we just read against the
-// current titles and fix any that changed, ready for the next request.
-async function healTitles (cid, members) {
-  if (!members.length) return
-
-  const tids = members.map(tidOfMember)
-  const topics = await Topics.getTopicsFields(tids, ['tid', 'title'])
-  const set = lexSet(cid)
-  const remove = []
-  const add = []
-
-  members.forEach((member, index) => {
-    const topic = topics[index]
-    if (!topic || !topic.tid) return
-
-    const wanted = lexMember(topic.title, tids[index])
-    if (member !== wanted) {
-      remove.push(member)
-      add.push(wanted)
-    }
-  })
-
-  if (!remove.length) return
-
-  // Only if it is still listed there; it may have moved since it was read.
-  const stillListed = await db.isSortedSetMembers(`cid:${cid}:tids`, add.map(tidOfMember))
-  await db.sortedSetRemove(set, remove)
-  const toAdd = add.filter((member, index) => stillListed[index])
-  if (toAdd.length) await db.sortedSetAdd(set, toAdd.map(() => 0), toAdd)
-}
-
 // Make a category's index hold exactly the topics in `cid:<cid>:tids`. With
 // `checkTitles`, every member is also checked against its topic's current
-// title; otherwise only the topics that are missing are looked up.
+// title and deleted state; otherwise only the topics that are missing are
+// looked up.
 async function reconcile (cid, { checkTitles = false } = {}) {
   const set = lexSet(cid)
   const [tids, members] = await Promise.all([
@@ -258,10 +286,10 @@ async function reconcile (cid, { checkTitles = false } = {}) {
   const add = []
   for (let i = 0; i < toCheck.length; i += 500) {
     const chunk = toCheck.slice(i, i + 500)
-    const topics = await Topics.getTopicsFields(chunk, ['title'])
+    const topics = await Topics.getTopicsFields(chunk, ['title', 'deleted'])
 
     chunk.forEach((tid, index) => {
-      const wanted = lexMember(topics[index] && topics[index].title, tid)
+      const wanted = memberOf(topics[index], tid)
       const current = membersOf.get(tid) || []
 
       current.filter(member => member !== wanted).forEach(member => remove.push(member))
@@ -291,17 +319,17 @@ async function getTopicCids (tid, cid) {
 }
 
 // Put a topic in, or take it out of, the index of each of these categories,
-// following whether `cid:<cid>:tids` lists it. `oldTitle` is the title it was
-// indexed under, if that has changed.
-async function syncTopic (tid, cids, title, oldTitle) {
-  const wanted = lexMember(title, tid)
-  const old = oldTitle !== undefined ? lexMember(oldTitle, tid) : null
+// following whether `cid:<cid>:tids` lists it. `oldMembers` are members it may
+// have been indexed under before a rename, delete or restore.
+async function syncTopic (tid, cids, topic, oldMembers = []) {
+  const wanted = memberOf(topic, tid)
+  const old = oldMembers.filter(member => member !== wanted)
 
   await Promise.all(cids.map(async (cid) => {
     const set = lexSet(cid)
     const listed = await db.isSortedSetMember(`cid:${cid}:tids`, tid)
 
-    if (old && old !== wanted) await db.sortedSetRemove(set, old)
+    if (old.length) await db.sortedSetRemove(set, old)
 
     if (listed) {
       await db.sortedSetAdd(set, 0, wanted)
@@ -427,42 +455,60 @@ async function runReindex () {
 exports.topicSave = async ({ topic }) => {
   if (!topic || !topic.tid || !isSortable(topic.cid)) return
 
-  await syncTopic(topic.tid, [String(topic.cid)], topic.title)
+  await syncTopic(topic.tid, [String(topic.cid)], topic)
 }
 
 // Fired after an edit is saved, with the title from before the edit.
 exports.topicEdit = async ({ topic }) => {
   if (!topic || !topic.tid || !topic.title || topic.title === topic.oldTitle) return
 
-  const cids = await getTopicCids(topic.tid, topic.cid)
-  await syncTopic(topic.tid, cids, topic.title, topic.oldTitle)
+  const [cids, deleted] = await Promise.all([
+    getTopicCids(topic.tid, topic.cid),
+    Topics.getTopicField(topic.tid, 'deleted'),
+  ])
+  await syncTopic(topic.tid, cids, { title: topic.title, deleted }, [lexMember(topic.oldTitle, topic.tid)])
 }
 
 exports.topicMove = async ({ tid, fromCid, toCid }) => {
-  const topic = await Topics.getTopicFields(tid, ['tid', 'cid', 'title'])
+  const topic = await Topics.getTopicFields(tid, ['tid', 'cid', 'title', 'deleted'])
   if (!topic || !topic.tid) return
 
   const cids = await getTopicCids(tid, toCid)
   if (isSortable(fromCid)) cids.push(String(fromCid))
 
-  await syncTopic(tid, [...new Set(cids)], topic.title)
+  await syncTopic(tid, [...new Set(cids)], topic)
 }
 
 // Pinned topics are not in the index; unpinned ones are.
 exports.topicPin = async ({ topic }) => {
   if (!topic || !topic.tid) return
 
-  const { title, cid } = await Topics.getTopicFields(topic.tid, ['title', 'cid'])
-  const cids = await getTopicCids(topic.tid, cid)
-  await syncTopic(topic.tid, cids, title)
+  const data = await Topics.getTopicFields(topic.tid, ['title', 'cid', 'deleted'])
+  const cids = await getTopicCids(topic.tid, data.cid)
+  await syncTopic(topic.tid, cids, data)
 }
+
+// A deleted topic moves to the end of the list, and back when it is restored.
+// NodeBB also deletes topics without this hook (merges, for one); those are
+// caught when a page is read.
+const topicDeleteOrRestore = async ({ topic }) => {
+  if (!topic || !topic.tid) return
+
+  const data = await Topics.getTopicFields(topic.tid, ['tid', 'title', 'cid', 'deleted'])
+  if (!data || !data.tid) return
+
+  const cids = await getTopicCids(topic.tid, data.cid)
+  await syncTopic(topic.tid, cids, data, [lexMember(data.title, topic.tid), deletedMember(topic.tid)])
+}
+exports.topicDelete = topicDeleteOrRestore
+exports.topicRestore = topicDeleteOrRestore
 
 // The crossposts of a purged topic are already gone when this fires, so those
 // categories are cleaned up the next time their counts are compared.
 exports.topicsPurge = async ({ topics }) => {
   await Promise.all((topics || [])
     .filter(topic => topic && topic.tid && isSortable(topic.cid))
-    .map(topic => db.sortedSetRemove(lexSet(topic.cid), lexMember(topic.title, topic.tid))))
+    .map(topic => db.sortedSetRemove(lexSet(topic.cid), [lexMember(topic.title, topic.tid), deletedMember(topic.tid)])))
 }
 
 exports.categoryDelete = async ({ cid }) => {
@@ -480,4 +526,4 @@ exports.adminBuild = async (header) => {
 }
 
 // For tests.
-exports._internals = { sortKey, lexMember, tidOfMember, reconcile, reindex, lexSet }
+exports._internals = { sortKey, lexMember, deletedMember, tidOfMember, reconcile, reindex, lexSet }
