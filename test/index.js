@@ -223,6 +223,15 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       await assert.rejects(reindex(), /reindex-running/)
       await first
     })
+
+    it('waits for a lock held by another process, and takes over one that is over an hour old', async () => {
+      await db.setObject('sortbytitle:lock', { holders: 1, startedAt: Date.now() })
+      await assert.rejects(reindex(), /reindex-running/)
+
+      await db.setObject('sortbytitle:lock', { holders: 2, startedAt: Date.now() - 2 * 60 * 60 * 1000 })
+      await reindex()
+      assert.strictEqual(await db.exists('sortbytitle:lock'), false)
+    })
   })
 
   describe('sort menu', () => {
