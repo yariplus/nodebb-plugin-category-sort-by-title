@@ -11,13 +11,13 @@ NodeBB 4.9.0 or greater.
 
 The plugin adds **A-Z** and **Z-A** to the sort menu on category pages. The other sort options work as before.
 
-Titles are compared without case, accents or punctuation, so "Éclair" sorts with the E's and "[SOLVED] Foo" with the S's. Pinned topics stay at the top, as with every other sort.
+Titles are compared without case, accents or punctuation, so "Éclair" sorts with the E's and "[SOLVED] Foo" with the S's. Pinned topics stay at the top, as with every other sort. Deleted topics come last in both orders: most readers can't see their titles, so their place in the list doesn't depend on them.
 
 Views filtered by a tag or an author keep NodeBB's default order.
 
 ## Index
 
-Each category keeps its topics in a title index, crossposted and fediverse topics included. It is updated when a topic is created, renamed, moved, pinned, unpinned or purged, and it also picks up changes NodeBB makes without telling plugins, like crossposts and expiring pins.
+Each category keeps its topics in a title index, crossposted and fediverse topics included. It is updated when a topic is created, renamed, moved, pinned, unpinned, deleted, restored or purged, and it also picks up changes NodeBB makes without telling plugins, like crossposts and expiring pins. Every page is checked against the topics' current state before it is shown.
 
 The index is built the first time the plugin starts, and again after an upgrade that changes it. If the order ever looks wrong, rebuild it with the **Re-index Topics** button under **Plugins > Category Sort by Title** in the ACP.
 

@@ -29,7 +29,7 @@ const privileges = globalThis.nodebb.require('./src/privileges')
 const pluginJson = require('../plugin.json')
 const library = require('../library')
 
-const { sortKey, lexMember, deletedMember, tidOfMember, reindex, lexSet } = library._internals
+const { sortKey, lexMember, deletedMember, tidOfMember, reindex, lexSet, lastResync } = library._internals
 
 describe('nodebb-plugin-category-sort-by-title', () => {
   let adminUid
@@ -270,6 +270,20 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       await topics.restore(tids.Apple)
     })
 
+    it('pages through several deleted topics the same way in both orders', async () => {
+      const cid = await createCategory('Deleted paging')
+      const own = {}
+      for (const title of ['e', 'b', 'd', 'a', 'c']) own[title] = String(await post(cid, title))
+      await toggle('delete', own.b)
+      await toggle('delete', own.d)
+
+      const deleted = [own.b, own.d].sort((x, y) => (deletedMember(x) < deletedMember(y) ? -1 : 1))
+      for (const perPage of [1, 2, 3, 4, 5]) {
+        assert.deepStrictEqual(await list(cid, 'a_z', { perPage }), [own.a, own.c, own.e, ...deleted], `A-Z perPage ${perPage}`)
+        assert.deepStrictEqual(await list(cid, 'z_a', { perPage }), [own.e, own.c, own.a, ...deleted], `Z-A perPage ${perPage}`)
+      }
+    })
+
     it('drops a deleted topic when it is purged', async () => {
       await toggle('delete', tids.Zucchini)
       await topics.purgePostsAndTopic(tids.Zucchini, adminUid)
@@ -285,6 +299,74 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       const members = await db.getSortedSetRange(lexSet(cid), 0, -1)
       assert.ok(members.includes(deletedMember(tids['Hidden plans'])))
       assert.ok(!members.includes(lexMember('Hidden plans', tids['Hidden plans'])))
+    })
+  })
+
+  describe('positions', () => {
+    let cid
+    const tids = {}
+
+    before(async () => {
+      cid = await createCategory('Positions')
+      for (const title of ['b', 'c', 'a']) tids[title] = String(await post(cid, title))
+    })
+
+    const getTids = async (start, stop, sort = 'a_z') => (await categories.getTopicIds({
+      cid, uid: userUid, start, stop, sort, query: { sort },
+    })).map(String)
+
+    it('counts negative positions back from the end, as NodeBB does', async () => {
+      assert.deepStrictEqual(await getTids(-2, -1), [tids.b, tids.c])
+      assert.deepStrictEqual(await getTids(-3, -2, 'z_a'), [tids.c, tids.b])
+      assert.deepStrictEqual(await getTids(0, -1), [tids.a, tids.b, tids.c])
+    })
+
+    it('gives nothing for positions outside the list', async () => {
+      assert.deepStrictEqual(await getTids(-40, -21), [])
+      assert.deepStrictEqual(await getTids(3e9, 3e9 + 19), [])
+      assert.deepStrictEqual(await getTids(3, 22, 'z_a'), [])
+    })
+  })
+
+  describe('other plugins', () => {
+    it('leaves a list another plugin narrowed to its own set alone', async () => {
+      const cid = await createCategory('Narrowed')
+      await post(cid, 'b hidden')
+      const shown = String(await post(cid, 'a shown'))
+      await db.sortedSetAdd(`cid:${cid}:tids:narrowed`, 1, shown)
+
+      const narrow = async (hookData) => {
+        if (String(hookData.data.cid) === String(cid)) hookData.set = `cid:${cid}:tids:narrowed`
+        return hookData
+      }
+      plugins.hooks.register('test-narrow', { hook: 'filter:categories.buildTopicsSortedSet', method: narrow, priority: 5 })
+      try {
+        assert.deepStrictEqual(await list(cid, 'a_z'), [shown])
+      } finally {
+        plugins.hooks.unregister('test-narrow', 'filter:categories.buildTopicsSortedSet', narrow)
+      }
+    })
+  })
+
+  describe('resync spacing', () => {
+    it('spaces out slow resyncs, but still drops topics the category stopped listing', async () => {
+      const from = await createCategory('Spacing from')
+      const to = await createCategory('Spacing to')
+      const here = String(await post(to, 'Already here'))
+      const tid = String(await post(from, 'Crossposted'))
+
+      // As if the last resync of `to` took a second, a moment ago.
+      lastResync.set(String(to), { at: Date.now(), took: 1000 })
+      await topics.crossposts.add(tid, to, 0)
+      assert.deepStrictEqual(await list(to, 'a_z'), [here])
+
+      lastResync.delete(String(to))
+      assert.deepStrictEqual(await list(to, 'a_z'), [here, tid])
+
+      lastResync.set(String(to), { at: Date.now(), took: 1000 })
+      await topics.crossposts.remove(tid, to, adminUid)
+      assert.deepStrictEqual(await list(to, 'a_z'), [here])
+      lastResync.delete(String(to))
     })
   })
 

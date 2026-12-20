@@ -109,11 +109,19 @@ exports.init = async ({ router }) => {
   }).catch(logError)
 }
 
+// The sets NodeBB itself lists a category's topics from, one per sort.
+const SORT_SETS = ['tids', 'tids:create', 'tids:posts', 'tids:votes', 'tids:views']
+const isSortSet = (set, cid) => typeof set === 'string' && SORT_SETS.some(suffix => set === `cid:${cid}:${suffix}`)
+
 exports.buildTopicsSortedSet = async (hookData) => {
+  const { set, data } = hookData
+
   // With a tag or author filter NodeBB intersects several sets by score, which
   // the title index cannot take part in, so those lists keep their usual order.
-  if (titleSort(hookData.data) && !Array.isArray(hookData.set) && isSortable(hookData.data.cid)) {
-    hookData.set = lexSet(hookData.data.cid)
+  // So does a list another plugin has narrowed to a set of its own: swapping
+  // that for the whole category would show topics it meant to leave out.
+  if (titleSort(data) && isSortable(data.cid) && isSortSet(set, data.cid)) {
+    hookData.set = lexSet(data.cid)
   }
 
   return hookData
@@ -164,37 +172,50 @@ exports.getTopicIds = async (hookData) => {
 // Stale members are fixed and the range read again; whatever is still stale
 // then is left out.
 async function getTitleSortedTids (cid, sort, start, stop) {
-  await ensureInSync(cid)
+  const range = toRange(start, stop, await ensureInSync(cid))
+  if (!range) return []
 
-  let members = await readTitleRange(cid, sort, start, stop)
+  let members = await readTitleRange(cid, sort, range)
   let checks = await checkMembers(cid, members)
 
   if (checks.some(check => check !== true)) {
     await repairMembers(cid, members, checks)
     // Removing members can leave the counts apart.
     await ensureInSync(cid)
-    members = await readTitleRange(cid, sort, start, stop)
+    members = await readTitleRange(cid, sort, range)
     checks = await checkMembers(cid, members)
   }
 
   return members.filter((member, index) => checks[index] === true).map(tidOfMember)
 }
 
+// NodeBB passes positions the Redis way: a negative one counts back from the
+// end, and a stop of -1 means the last topic. The index is read with an offset
+// and a count instead, which PostgreSQL and MongoDB refuse to take negative
+// (`?page=-1` used to fail there), so convert them, keeping inside the index.
+function toRange (start, stop, size) {
+  if (start < 0) start = Math.max(0, size + start)
+  if (stop < 0) stop = size + stop
+  stop = Math.min(stop, size - 1)
+
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(stop) || stop < start) return null
+  return { start, stop, size }
+}
+
 // A-Z reads the index forwards, so deleted topics come last. Z-A reads the
-// titled members backwards, then the deleted ones.
-async function readTitleRange (cid, sort, start, stop) {
+// titled members backwards, then the deleted ones. Those hold the last
+// positions of the list, so they are counted back from its end: counting the
+// titled members instead would load them all on MongoDB.
+async function readTitleRange (cid, sort, { start, stop, size }) {
   const set = lexSet(cid)
-  const count = stop === -1 ? -1 : stop - start + 1
+  const count = stop - start + 1
   if (sort !== 'z_a') return db.getSortedSetRangeByLex(set, '-', '+', start, count)
 
-  const titled = await db.sortedSetLexCount(set, '-', `(${DELETED_KEY}`)
-  const members = start < titled ?
-    await db.getSortedSetRevRangeByLex(set, `(${DELETED_KEY}`, '-', start, count) :
-    []
-
-  if (count === -1 || members.length < count) {
-    const rest = count === -1 ? -1 : count - members.length
-    members.push(...await db.getSortedSetRangeByLex(set, `[${DELETED_KEY}`, '+', Math.max(0, start - titled), rest))
+  const members = await db.getSortedSetRevRangeByLex(set, `(${DELETED_KEY}`, '-', start, count)
+  if (members.length < count) {
+    const from = start + members.length
+    const deleted = await db.getSortedSetRevRangeByLex(set, '+', `[${DELETED_KEY}`, size - 1 - stop, stop - from + 1)
+    members.push(...deleted.reverse())
   }
   return members
 }
@@ -236,20 +257,40 @@ async function repairMembers (cid, members, checks) {
 // Some changes happen without any plugin hook firing: crossposts, pins
 // expiring, scheduled topics going live. Each of them changes the size of
 // `cid:<cid>:tids`, so we resync the index whenever the two counts differ.
+// Returns the size of the index.
 const syncing = new Map()
 
 async function ensureInSync (cid) {
   const [indexed, listed] = await db.sortedSetsCard([lexSet(cid), `cid:${cid}:tids`])
-  if (indexed === listed) return
+  if (indexed === listed || resyncedRecently(cid)) return indexed
 
   await reconcileOnce(cid)
+  return db.sortedSetCard(lexSet(cid))
+}
+
+// A resync reads every topic id in the category. Any member can change the
+// counts without a hook, by adding and removing a crosspost, so a resync that
+// took longer than SLOW_RESYNC ms waits RESYNC_SPACING times as long before
+// the next one (about 8 seconds for 100,000 topics on Redis). Pages are still
+// checked member by member in between.
+const SLOW_RESYNC = 50
+const RESYNC_SPACING = 50
+const lastResync = new Map()
+
+function resyncedRecently (cid) {
+  const last = lastResync.get(String(cid))
+  return !!last && last.took > SLOW_RESYNC && Date.now() - last.at < last.took * RESYNC_SPACING
 }
 
 // Run at most one reconcile per category, even if lots of requests want one.
 async function reconcileOnce (cid) {
   const key = String(cid)
   if (!syncing.has(key)) {
-    syncing.set(key, reconcile(cid).finally(() => syncing.delete(key)))
+    const started = Date.now()
+    syncing.set(key, reconcile(cid).finally(() => {
+      syncing.delete(key)
+      lastResync.set(key, { at: Date.now(), took: Date.now() - started })
+    }))
   }
   await syncing.get(key)
 }
@@ -526,4 +567,4 @@ exports.adminBuild = async (header) => {
 }
 
 // For tests.
-exports._internals = { sortKey, lexMember, deletedMember, tidOfMember, reconcile, reindex, lexSet }
+exports._internals = { sortKey, lexMember, deletedMember, tidOfMember, reconcile, reindex, lexSet, lastResync }
