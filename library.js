@@ -10,6 +10,7 @@ const db           = nbbRequire('./src/database')
 const routeHelpers = nbbRequire('./src/routes/helpers')
 const meta         = nbbRequire('./src/meta')
 const batch        = nbbRequire('./src/batch')
+const translator   = nbbRequire('./src/translator')
 
 const winston   = nbbRequire('winston')
 const nconf     = nbbRequire('nconf')
@@ -18,7 +19,7 @@ const validator = nbbRequire('validator')
 // Bump to have every forum re-index its topics on the next start.
 const INDEX_VERSION = '3.0.0'
 
-const SORTS = { a_z: 'A-Z', z_a: 'Z-A' }
+const SORTS = { a_z: '[[category-sort-by-title:a-z]]', z_a: '[[category-sort-by-title:z-a]]' }
 
 // Each category has a sorted set `cid:<cid>:tids:lex` that holds the same
 // topics as `cid:<cid>:tids`: every topic listed in the category, crossposts
@@ -67,8 +68,15 @@ const titleSort = (data) => {
 const logError = err => winston.error(`[sort-by-title] ${err.stack || err}`)
 
 exports.init = async ({ router }) => {
-  routeHelpers.setupAdminPageRoute(router, '/admin/plugins/category-sort-by-title', (req, res) => {
-    res.render('admin/plugins/category-sort-by-title', { title: 'Category Sort by Title' })
+  // Translated here rather than in the template, which works the same on every
+  // NodeBB 4 version whether or not its templates have the `tx` helper.
+  routeHelpers.setupAdminPageRoute(router, '/admin/plugins/category-sort-by-title', async (req, res) => {
+    const lang = (res.locals.config && res.locals.config.acpLang) || meta.config.defaultLang || 'en-GB'
+    const keys = ['title', 'intro', 'help', 'reindex']
+    const strings = await Promise.all(keys.map(key => translator.translate(`[[category-sort-by-title:admin.${key}]]`, lang)))
+    const text = Object.fromEntries(keys.map((key, index) => [key, strings[index]]))
+
+    res.render('admin/plugins/category-sort-by-title', { title: text.title, text })
   })
 
   // The category page replaces a sort it does not know with the forum's default
@@ -284,11 +292,16 @@ async function syncTopic (tid, cids, title, oldTitle) {
   }))
 }
 
-// Show the title sort as the selected one in the category's sort menu.
-exports.categoryBuild = async (hookData) => {
-  const sort = titleSort({ query: hookData.req && hookData.req.query })
+// A tag or author filter keeps NodeBB's default order, see buildTopicsSortedSet.
+const isFiltered = query => !!(query && (query.tag || query.author))
 
-  if (sort && hookData.templateData) {
+// Show the title sort as the selected one in the category's sort menu, unless
+// a filter means the list is not in title order.
+exports.categoryBuild = async (hookData) => {
+  const query = hookData.req && hookData.req.query
+  const sort = titleSort({ query })
+
+  if (sort && !isFiltered(query) && hookData.templateData) {
     hookData.templateData.sortOption = sort
     hookData.templateData.sortOptionLabel = SORTS[sort]
   }
@@ -299,12 +312,12 @@ exports.categoryBuild = async (hookData) => {
 let reindexing = null
 
 async function reindex () {
-  if (reindexing) throw new Error('A re-index is already running.')
+  if (reindexing) throw new Error('[[category-sort-by-title:admin.reindex-running]]')
 
   // Shared between NodeBB processes, and given up after an hour in case the
   // process that holds it dies.
   const holders = await db.incrObjectField('sortbytitle:lock', 'holders')
-  if (holders !== 1) throw new Error('A re-index is already running.')
+  if (holders !== 1) throw new Error('[[category-sort-by-title:admin.reindex-running]]')
   await db.pexpire('sortbytitle:lock', 60 * 60 * 1000)
 
   reindexing = runReindex().finally(async () => {
@@ -414,7 +427,7 @@ exports.adminBuild = async (header) => {
   header.plugins.push({
     route: '/plugins/category-sort-by-title',
     icon: 'fa-arrow-down-a-z',
-    name: 'Category Sort by Title',
+    name: '[[category-sort-by-title:admin.title]]',
   })
 
   return header
