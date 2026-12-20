@@ -1,0 +1,241 @@
+'use strict'
+
+// Run from a NodeBB checkout that has this plugin in node_modules and a
+// `test_database` in config.json:
+//   npx mocha node_modules/nodebb-plugin-category-sort-by-title/test
+
+/* eslint-env mocha */
+
+const assert = require('assert')
+const path = require('path')
+
+// Lets `require.main.require` reach NodeBB's modules when mocha is the main module.
+require(path.join(process.cwd(), 'require-main'))
+
+const db = require.main.require('./test/mocks/databasemock')
+const plugins = require.main.require('./src/plugins')
+const categories = require.main.require('./src/categories')
+const topics = require.main.require('./src/topics')
+const posts = require.main.require('./src/posts')
+const user = require.main.require('./src/user')
+const groups = require.main.require('./src/groups')
+const privileges = require.main.require('./src/privileges')
+
+const pluginJson = require('../plugin.json')
+const library = require('../library')
+
+const { sortKey, lexMember, tidOfMember, reindex, lexSet } = library._internals
+
+describe('nodebb-plugin-category-sort-by-title', () => {
+  let adminUid
+  let userUid
+
+  before(async () => {
+    pluginJson.hooks
+      .filter(({ hook }) => hook !== 'static:app.load')
+      .forEach(({ hook, method }) => {
+        assert.strictEqual(typeof library[method], 'function', `${method} is missing`)
+        plugins.hooks.register(pluginJson.id, { hook, method: library[method] })
+      })
+
+    adminUid = await user.create({ username: 'sortadmin' })
+    userUid = await user.create({ username: 'sortuser' })
+    await groups.join('administrators', adminUid)
+  })
+
+  async function createCategory (name) {
+    const { cid } = await categories.create({ name })
+    return cid
+  }
+
+  async function post (cid, title, extra = {}) {
+    const { topicData } = await topics.post({ uid: adminUid, cid, title, content: 'Some content here', ...extra })
+    return topicData.tid
+  }
+
+  // Every topic id in a category, page by page, as a visitor would see them.
+  async function list (cid, sort, { perPage = 3, uid = userUid } = {}) {
+    const { topic_count: count } = await categories.getCategoryFields(cid, ['topic_count'])
+    const seen = []
+    for (let start = 0; start < count + perPage; start += perPage) {
+      // eslint-disable-next-line no-await-in-loop
+      const tids = await categories.getTopicIds({
+        cid, uid, start, stop: start + perPage - 1, sort, query: { sort },
+      })
+      seen.push(...tids.map(String))
+    }
+    return seen
+  }
+
+  async function titlesOf (tids) {
+    const data = await topics.getTopicsFields(tids, ['title'])
+    return data.map(topic => topic.title)
+  }
+
+  describe('sort key', () => {
+    it('sorts a title before longer titles that start with it', () => {
+      const members = ['Apple pie', 'Apple 2', 'Apple', 'Apples'].map((title, i) => lexMember(title, i + 1))
+      const sorted = [...members].sort()
+      assert.deepStrictEqual(sorted.map(tidOfMember), ['3', '2', '1', '4'])
+    })
+
+    it('ignores accents, case and punctuation', () => {
+      assert.strictEqual(sortKey('Éclair'), 'eclair')
+      assert.strictEqual(sortKey('[SOLVED]  Foo -- bar!'), 'solved foo bar')
+      assert.strictEqual(sortKey('Tom &amp; Jerry'), 'tom jerry')
+      assert.strictEqual(sortKey('🎉🎉'), '')
+    })
+
+    it('reads the tid of members written by 2.x', () => {
+      assert.strictEqual(tidOfMember('some-title:42'), '42')
+      assert.strictEqual(tidOfMember(lexMember('', 7)), '7')
+      assert.strictEqual(tidOfMember(lexMember('x', 'a0b1-uuid')), 'a0b1-uuid')
+      assert.strictEqual(tidOfMember(lexMember('some: title', 42)), '42')
+    })
+  })
+
+  describe('category lists', () => {
+    let cid
+    const tids = {}
+    const titles = ['banana', 'Apple pie', 'Zebra', 'Apple', 'Éclair', 'cherry', 'Apple 2', 'date', 'fig']
+
+    before(async () => {
+      cid = await createCategory('Sort test')
+      for (const title of titles) {
+        // eslint-disable-next-line no-await-in-loop
+        tids[title] = String(await post(cid, title))
+      }
+    })
+
+    it('lists topics A-Z', async () => {
+      const listed = await list(cid, 'a_z')
+      assert.deepStrictEqual(await titlesOf(listed),
+        ['Apple', 'Apple 2', 'Apple pie', 'banana', 'cherry', 'date', 'Éclair', 'fig', 'Zebra'])
+    })
+
+    it('lists topics Z-A', async () => {
+      const listed = await list(cid, 'z_a')
+      assert.deepStrictEqual(await titlesOf(listed),
+        ['Zebra', 'fig', 'Éclair', 'date', 'cherry', 'banana', 'Apple pie', 'Apple 2', 'Apple'])
+    })
+
+    it('shows pinned topics first and every other topic once', async () => {
+      await topics.tools.pin(tids.cherry, adminUid)
+      await topics.tools.pin(tids.Zebra, adminUid)
+
+      for (const perPage of [1, 2, 3, 4, 20]) {
+        // eslint-disable-next-line no-await-in-loop
+        const listed = await titlesOf(await list(cid, 'a_z', { perPage }))
+        assert.deepStrictEqual(listed.slice(2), ['Apple', 'Apple 2', 'Apple pie', 'banana', 'date', 'Éclair', 'fig'], `perPage ${perPage}`)
+        assert.deepStrictEqual([...listed.slice(0, 2)].sort(), ['Zebra', 'cherry'])
+      }
+
+      await topics.tools.unpin(tids.cherry, adminUid)
+      await topics.tools.unpin(tids.Zebra, adminUid)
+      const listed = await titlesOf(await list(cid, 'a_z'))
+      assert.strictEqual(listed.length, titles.length)
+    })
+
+    it('moves a renamed topic', async () => {
+      const mainPid = await topics.getTopicField(tids.banana, 'mainPid')
+      await posts.edit({ pid: mainPid, uid: adminUid, title: 'Aardvark', content: 'Some content here' })
+
+      const listed = await titlesOf(await list(cid, 'a_z'))
+      assert.strictEqual(listed[0], 'Aardvark')
+      assert.strictEqual(listed.length, titles.length)
+    })
+
+    it('catches up with a title changed without a hook', async () => {
+      await topics.setTopicFields(tids.fig, { title: 'Aaa fig', slug: `${tids.fig}/aaa-fig` })
+
+      await list(cid, 'a_z') // sees the stale member and fixes it
+      await new Promise(resolve => setTimeout(resolve, 200))
+
+      const listed = await titlesOf(await list(cid, 'a_z'))
+      assert.strictEqual(listed[0], 'Aaa fig')
+      assert.strictEqual(listed.length, titles.length)
+    })
+
+    it('follows a topic moved to another category', async () => {
+      const other = await createCategory('Other')
+      await topics.tools.move(tids.date, { cid: other, uid: adminUid })
+
+      assert.ok(!(await list(cid, 'a_z')).includes(tids.date))
+      assert.deepStrictEqual(await list(other, 'a_z'), [tids.date])
+    })
+
+    it('drops a purged topic', async () => {
+      await topics.purgePostsAndTopic(tids.Zebra, adminUid)
+      assert.ok(!(await list(cid, 'a_z')).includes(tids.Zebra))
+      assert.ok(!(await db.getSortedSetRange(lexSet(cid), 0, -1)).some(member => tidOfMember(member) === tids.Zebra))
+    })
+  })
+
+  describe('crossposts', () => {
+    it('lists a crossposted topic in both categories, and drops it when the crosspost is removed', async () => {
+      const from = await createCategory('Crosspost from')
+      const to = await createCategory('Crosspost to')
+      await post(to, 'Already here')
+      const tid = String(await post(from, 'Crossposted'))
+
+      await topics.crossposts.add(tid, to, 0)
+      assert.deepStrictEqual(await titlesOf(await list(to, 'a_z')), ['Already here', 'Crossposted'])
+
+      await topics.crossposts.remove(tid, to, adminUid)
+      assert.deepStrictEqual(await titlesOf(await list(to, 'a_z')), ['Already here'])
+    })
+  })
+
+  describe('scheduled topics', () => {
+    it('are not listed for users who cannot see them', async () => {
+      const cid = await createCategory('Scheduled')
+      await post(cid, 'Published')
+      const scheduled = String(await post(cid, 'Scheduled', { timestamp: Date.now() + 3600000 }))
+
+      const canSchedule = await privileges.categories.can('topics:schedule', cid, userUid)
+      assert.strictEqual(canSchedule, false)
+
+      assert.deepStrictEqual(await titlesOf(await list(cid, 'a_z')), ['Published'])
+      assert.ok((await list(cid, 'a_z', { uid: adminUid })).includes(scheduled))
+    })
+  })
+
+  describe('re-index', () => {
+    it('rebuilds the index, replacing old and stray members', async () => {
+      const cid = await createCategory('Reindex')
+      const tid = String(await post(cid, 'Only topic'))
+
+      await db.delete(lexSet(cid))
+      await db.sortedSetAdd(lexSet(cid), [0, 0], ['only-topic:' + tid, 'gone:99999'])
+      await db.sortedSetAdd(lexSet(424242), 0, 'orphan:1')
+
+      await reindex()
+
+      assert.deepStrictEqual(await db.getSortedSetRange(lexSet(cid), 0, -1), [lexMember('Only topic', tid)])
+      assert.strictEqual(await db.exists(lexSet(424242)), false)
+      assert.strictEqual(await db.get('sortbytitle'), '3.0.0')
+    })
+
+    it('refuses to run twice at once', async () => {
+      const first = reindex()
+      await assert.rejects(reindex(), /already running/)
+      await first
+    })
+  })
+
+  describe('views it leaves alone', () => {
+    it('keeps the default order with a tag filter', async () => {
+      const cid = await createCategory('Tagged')
+      const a = String(await post(cid, 'b tagged', { tags: ['sorttag'] }))
+      const b = String(await post(cid, 'a tagged', { tags: ['sorttag'] }))
+      const tids = await categories.getTopicIds({
+        cid, uid: userUid, start: 0, stop: 9, sort: 'a_z', query: { sort: 'a_z', tag: 'sorttag' }, tag: 'sorttag',
+      })
+      assert.deepStrictEqual(tids.map(String), [b, a])
+    })
+  })
+
+  after(() => {
+    pluginJson.hooks.forEach(({ hook, method }) => plugins.hooks.unregister(pluginJson.id, hook, library[method]))
+  })
+})
