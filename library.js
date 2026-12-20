@@ -236,7 +236,6 @@ async function reconcile (cid, { checkTitles = false } = {}) {
   const add = []
   for (let i = 0; i < toCheck.length; i += 500) {
     const chunk = toCheck.slice(i, i + 500)
-    // eslint-disable-next-line no-await-in-loop
     const topics = await Topics.getTopicsFields(chunk, ['title'])
 
     chunk.forEach((tid, index) => {
@@ -249,12 +248,10 @@ async function reconcile (cid, { checkTitles = false } = {}) {
   }
 
   for (let i = 0; i < remove.length; i += 500) {
-    // eslint-disable-next-line no-await-in-loop
     await db.sortedSetRemove(set, remove.slice(i, i + 500))
   }
   for (let i = 0; i < add.length; i += 500) {
     const chunk = add.slice(i, i + 500)
-    // eslint-disable-next-line no-await-in-loop
     await db.sortedSetAdd(set, chunk.map(() => 0), chunk)
   }
 
@@ -362,7 +359,6 @@ async function runReindex () {
   let added = 0
   let removed = 0
   for (const cid of cids) {
-    // eslint-disable-next-line no-await-in-loop
     const result = await reconcile(cid, { checkTitles: true })
     added += result.added
     removed += result.removed

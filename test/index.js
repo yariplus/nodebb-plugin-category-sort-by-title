@@ -2,9 +2,7 @@
 
 // Run from a NodeBB checkout that has this plugin in node_modules and a
 // `test_database` in config.json:
-//   npx mocha node_modules/nodebb-plugin-category-sort-by-title/test
-
-/* eslint-env mocha */
+//   npx mocha node_modules/nodebb-plugin-category-sort-by-title/test/index.js
 
 const assert = require('assert')
 const path = require('path')
@@ -58,7 +56,6 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     const { topic_count: count } = await categories.getCategoryFields(cid, ['topic_count'])
     const seen = []
     for (let start = 0; start < count + perPage; start += perPage) {
-      // eslint-disable-next-line no-await-in-loop
       const tids = await categories.getTopicIds({
         cid, uid, start, stop: start + perPage - 1, sort, query: { sort },
       })
@@ -102,7 +99,6 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     before(async () => {
       cid = await createCategory('Sort test')
       for (const title of titles) {
-        // eslint-disable-next-line no-await-in-loop
         tids[title] = String(await post(cid, title))
       }
     })
@@ -124,7 +120,6 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       await topics.tools.pin(tids.Zebra, adminUid)
 
       for (const perPage of [1, 2, 3, 4, 20]) {
-        // eslint-disable-next-line no-await-in-loop
         const listed = await titlesOf(await list(cid, 'a_z', { perPage }))
         assert.deepStrictEqual(listed.slice(2), ['Apple', 'Apple 2', 'Apple pie', 'banana', 'date', 'Éclair', 'fig'], `perPage ${perPage}`)
         assert.deepStrictEqual([...listed.slice(0, 2)].sort(), ['Zebra', 'cherry'])
@@ -232,7 +227,6 @@ describe('nodebb-plugin-category-sort-by-title', () => {
 
     it('does not when a tag or author filter keeps the default order', async () => {
       for (const query of [{ sort: 'a_z', tag: 'foo' }, { sort: 'a_z', author: 'bar' }]) {
-        // eslint-disable-next-line no-await-in-loop
         const { templateData } = await library.categoryBuild({ req: { query }, templateData: { sortOption: 'recently_replied' } })
         assert.strictEqual(templateData.sortOption, 'recently_replied')
       }

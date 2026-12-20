@@ -4,6 +4,12 @@
   "description": "Sort category topics alphabetically.",
   "license": "MIT",
   "main": "./library.js",
+  "files": [
+    "library.js",
+    "plugin.json",
+    "public/",
+    "languages/"
+  ],
   "repository": "yariplus/nodebb-plugin-category-sort-by-title",
   "homepage": "https://github.com/yariplus/nodebb-plugin-category-sort-by-title",
   "bugs": "https://github.com/yariplus/nodebb-plugin-category-sort-by-title/issues",
@@ -18,5 +24,13 @@
   ],
   "nbbpm": {
     "compatibility": "^4.9.0"
+  },
+  "scripts": {
+    "lint": "eslint ."
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0"
   }
 }
