@@ -1,0 +1,11 @@
+{
+	"a-z": "A-Z",
+	"z-a": "Z-A",
+	"admin.title": "Category Sort by Title",
+	"admin.intro": "Adds A-Z and Z-A to the sort menu of category pages.",
+	"admin.help": "Topics are indexed by title as they are created, renamed, moved, pinned and purged. Re-index if the title order ever looks wrong.",
+	"admin.reindex": "Re-index Topics",
+	"admin.reindexing": "Re-indexing topics...",
+	"admin.reindex-done": "Re-index complete, took %1 seconds.",
+	"admin.reindex-running": "A re-index is already running."
+}

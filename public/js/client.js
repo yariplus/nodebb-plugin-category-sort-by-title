@@ -5,19 +5,34 @@ $(window).on('action:ajaxify.end', function () {
 
   if (!ajaxify.data || ajaxify.data.template.name !== 'category') return
 
+  // A tag or author filter keeps NodeBB's default order, so the title sorts
+  // would do nothing there.
+  const params = utils.params()
+  if (params.tag || params.author) return
+
   const $menu = $('[component="thread/sort"] ul.dropdown-menu')
   if (!$menu.length || $menu.find('[data-sort="a_z"]').length) return
 
   const current = ajaxify.data.sortOption
 
-  ;[['a_z', 'A-Z'], ['z_a', 'Z-A']].forEach(function (sort) {
-    $menu.append(
-      '<li>' +
-        '<a class="dropdown-item rounded-1 d-flex align-items-center gap-2" href="#" data-sort="' + sort[0] + '" role="menuitem">' +
-          '<span class="flex-grow-1">' + sort[1] + '</span>' +
-          '<i class="flex-shrink-0 fa fa-fw text-secondary' + (current === sort[0] ? ' fa-check' : '') + '"></i>' +
-        '</a>' +
-      '</li>'
-    )
+  require(['translator'], function (translator) {
+    translator.translate('[[category-sort-by-title:a-z]]|[[category-sort-by-title:z-a]]', function (labels) {
+      labels = labels.split('|')
+
+      ;[['a_z', labels[0]], ['z_a', labels[1]]].forEach(function (sort) {
+        const $item = $(
+          '<li>' +
+            '<a class="dropdown-item rounded-1 d-flex align-items-center gap-2" href="#" role="menuitem">' +
+              '<span class="flex-grow-1"></span>' +
+              '<i class="flex-shrink-0 fa fa-fw text-secondary"></i>' +
+            '</a>' +
+          '</li>'
+        )
+        $item.find('a').attr('data-sort', sort[0])
+        $item.find('span').text(sort[1])
+        $item.find('i').toggleClass('fa-check', current === sort[0])
+        $menu.append($item)
+      })
+    })
   })
 })

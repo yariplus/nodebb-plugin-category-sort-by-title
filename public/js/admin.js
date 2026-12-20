@@ -10,14 +10,15 @@ define('admin/plugins/category-sort-by-title', ['alerts'], function (alerts) {
       const started = Date.now()
 
       $button.prop('disabled', true)
-      alerts.info('Re-indexing topics...')
+      alerts.info('[[category-sort-by-title:admin.reindexing]]')
 
       socket.emit('admin.sortbytitle.reindex', {}, function (err) {
         $button.prop('disabled', false)
 
         if (err) return alerts.error(err)
 
-        alerts.success('Re-index complete, took ' + ((Date.now() - started) / 1000) + ' seconds.')
+        const seconds = ((Date.now() - started) / 1000).toFixed(1)
+        alerts.success('[[category-sort-by-title:admin.reindex-done, ' + seconds + ']]')
       })
     })
   }

@@ -218,8 +218,24 @@ describe('nodebb-plugin-category-sort-by-title', () => {
 
     it('refuses to run twice at once', async () => {
       const first = reindex()
-      await assert.rejects(reindex(), /already running/)
+      await assert.rejects(reindex(), /reindex-running/)
       await first
+    })
+  })
+
+  describe('sort menu', () => {
+    it('marks the title sort as selected', async () => {
+      const { templateData } = await library.categoryBuild({ req: { query: { sort: 'z_a' } }, templateData: {} })
+      assert.strictEqual(templateData.sortOption, 'z_a')
+      assert.strictEqual(templateData.sortOptionLabel, '[[category-sort-by-title:z-a]]')
+    })
+
+    it('does not when a tag or author filter keeps the default order', async () => {
+      for (const query of [{ sort: 'a_z', tag: 'foo' }, { sort: 'a_z', author: 'bar' }]) {
+        // eslint-disable-next-line no-await-in-loop
+        const { templateData } = await library.categoryBuild({ req: { query }, templateData: { sortOption: 'recently_replied' } })
+        assert.strictEqual(templateData.sortOption, 'recently_replied')
+      }
     })
   })
 
