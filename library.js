@@ -62,7 +62,8 @@ const isSortable = cid => cid !== undefined && cid !== null && String(cid) !== '
 // else with the forum default, so the requested sort is read from the query.
 const titleSort = (data) => {
   const sort = (data && data.query && data.query.sort) || (data && data.sort)
-  return Object.hasOwn(SORTS, sort) ? sort : null
+  // A query string can also give an array, which `hasOwn` would accept.
+  return typeof sort === 'string' && Object.hasOwn(SORTS, sort) ? sort : null
 }
 
 const logError = err => winston.error(`[sort-by-title] ${err.stack || err}`)
@@ -142,18 +143,36 @@ exports.getTopicIds = async (hookData) => {
 // The tids at positions `start` to `stop` of a category's unpinned topics in
 // title order. The index holds the same topics as `cid:<cid>:tids`, so these
 // positions line up with NodeBB's own paging.
+//
+// NodeBB shows every tid this returns without checking it again, so a tid is
+// only returned while `cid:<cid>:tids` still lists it. The counts alone can
+// match while the index is out of date (a crosspost removed while another
+// topic went live), and a stale member could be a topic that has since left
+// for a category the reader cannot see.
 async function getTitleSortedTids (cid, sort, start, stop) {
   await ensureInSync(cid)
 
-  const set = lexSet(cid)
-  const count = stop === -1 ? -1 : stop - start + 1
-  const members = sort === 'z_a' ?
-    await db.getSortedSetRevRangeByLex(set, '+', '-', start, count) :
-    await db.getSortedSetRangeByLex(set, '-', '+', start, count)
+  let members = await readTitleRange(cid, sort, start, stop)
+  let listed = await db.isSortedSetMembers(`cid:${cid}:tids`, members.map(tidOfMember))
 
+  if (listed.includes(false)) {
+    await reconcileOnce(cid)
+    members = await readTitleRange(cid, sort, start, stop)
+    listed = await db.isSortedSetMembers(`cid:${cid}:tids`, members.map(tidOfMember))
+  }
+
+  members = members.filter((member, index) => listed[index])
   healTitles(cid, members).catch(logError)
 
   return members.map(tidOfMember)
+}
+
+function readTitleRange (cid, sort, start, stop) {
+  const set = lexSet(cid)
+  const count = stop === -1 ? -1 : stop - start + 1
+  return sort === 'z_a' ?
+    db.getSortedSetRevRangeByLex(set, '+', '-', start, count) :
+    db.getSortedSetRangeByLex(set, '-', '+', start, count)
 }
 
 // Some changes reach a category without a hook a plugin can listen to:
@@ -166,6 +185,11 @@ async function ensureInSync (cid) {
   const [indexed, listed] = await db.sortedSetsCard([lexSet(cid), `cid:${cid}:tids`])
   if (indexed === listed) return
 
+  await reconcileOnce(cid)
+}
+
+// One reconcile per category at a time, however many requests ask for it.
+async function reconcileOnce (cid) {
   const key = String(cid)
   if (!syncing.has(key)) {
     syncing.set(key, reconcile(cid).finally(() => syncing.delete(key)))

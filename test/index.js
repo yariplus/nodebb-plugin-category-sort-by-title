@@ -188,6 +188,31 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     })
   })
 
+  describe('stale index', () => {
+    it('never lists a topic the category no longer lists, even when the counts match', async () => {
+      const open = await createCategory('Stale open')
+      const hidden = await createCategory('Stale hidden')
+      await post(open, 'Visible')
+      const secret = String(await post(hidden, 'Secret'))
+      const other = String(await post(hidden, 'Other'))
+
+      // The index of `open` keeps a member for `secret`, which it does not
+      // list, and misses `other`, which it does: same count, wrong topics.
+      await db.sortedSetAdd(lexSet(open), 0, lexMember('Secret', secret))
+      await db.sortedSetAdd(`cid:${open}:tids`, Date.now(), other)
+
+      const listed = await list(open, 'a_z')
+      assert.ok(!listed.includes(secret))
+      assert.deepStrictEqual(await titlesOf(listed), ['Other', 'Visible'])
+      assert.ok(!(await db.getSortedSetRange(lexSet(open), 0, -1)).some(member => tidOfMember(member) === secret))
+    })
+
+    it('ignores a sort given as an array', async () => {
+      const { templateData } = await library.categoryBuild({ req: { query: { sort: ['a_z'] } }, templateData: { sortOption: 'recently_replied' } })
+      assert.strictEqual(templateData.sortOption, 'recently_replied')
+    })
+  })
+
   describe('scheduled topics', () => {
     it('are not listed for users who cannot see them', async () => {
       const cid = await createCategory('Scheduled')
