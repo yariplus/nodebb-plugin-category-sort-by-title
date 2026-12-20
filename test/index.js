@@ -29,7 +29,7 @@ const privileges = globalThis.nodebb.require('./src/privileges')
 const pluginJson = require('../plugin.json')
 const library = require('../library')
 
-const { sortKey, lexMember, tidOfMember, reindex, lexSet } = library._internals
+const { sortKey, lexMember, deletedMember, tidOfMember, reindex, lexSet, lastResync } = library._internals
 
 describe('nodebb-plugin-category-sort-by-title', () => {
   let adminUid
@@ -95,6 +95,7 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       assert.strictEqual(tidOfMember(lexMember('', 7)), '7')
       assert.strictEqual(tidOfMember(lexMember('x', 'a0b1-uuid')), 'a0b1-uuid')
       assert.strictEqual(tidOfMember(lexMember('some: title', 42)), '42')
+      assert.strictEqual(tidOfMember(deletedMember(42)), '42')
     })
   })
 
@@ -213,6 +214,162 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     })
   })
 
+  describe('deleted topics', () => {
+    // Readers without view_deleted see a deleted topic without its title, so
+    // its place in the list must not depend on that title.
+    let cid
+    const tids = {}
+
+    // NodeBB fires the delete and restore hooks without waiting for them.
+    const toggle = async (method, tid) => {
+      await topics.tools[method](tid, adminUid)
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+
+    before(async () => {
+      cid = await createCategory('Deleted')
+      for (const title of ['Apple', 'Mango', 'Hidden plans', 'Zucchini']) {
+        tids[title] = String(await post(cid, title))
+      }
+    })
+
+    it('lists a deleted topic last in both orders, and back in place once restored', async () => {
+      await toggle('delete', tids['Hidden plans'])
+
+      assert.deepStrictEqual(await list(cid, 'a_z'), [tids.Apple, tids.Mango, tids.Zucchini, tids['Hidden plans']])
+      assert.deepStrictEqual(await list(cid, 'z_a'), [tids.Zucchini, tids.Mango, tids.Apple, tids['Hidden plans']])
+      for (const perPage of [1, 2, 3]) {
+        assert.deepStrictEqual(await list(cid, 'z_a', { perPage }), [tids.Zucchini, tids.Mango, tids.Apple, tids['Hidden plans']], `perPage ${perPage}`)
+      }
+
+      await toggle('restore', tids['Hidden plans'])
+      assert.deepStrictEqual(await list(cid, 'a_z'), [tids.Apple, tids['Hidden plans'], tids.Mango, tids.Zucchini])
+    })
+
+    it('keeps a deleted topic last when it is renamed', async () => {
+      await toggle('delete', tids.Mango)
+      const mainPid = await topics.getTopicField(tids.Mango, 'mainPid')
+      await posts.edit({ pid: mainPid, uid: adminUid, title: 'Aaa renamed', content: 'Some content here' })
+
+      assert.deepStrictEqual((await list(cid, 'a_z')).pop(), tids.Mango)
+      await toggle('restore', tids.Mango)
+      assert.deepStrictEqual((await list(cid, 'a_z'))[0], tids.Mango)
+    })
+
+    it('never shows a topic deleted without a hook at its title\'s place', async () => {
+      // Merges delete topics this way.
+      await topics.delete(tids.Apple, adminUid)
+
+      for (const perPage of [1, 2, 3, 4]) {
+        const tidsOnFirstPage = await categories.getTopicIds({
+          cid, uid: userUid, start: 0, stop: perPage - 1, sort: 'a_z', query: { sort: 'a_z' },
+        })
+        assert.ok(!tidsOnFirstPage.map(String).includes(tids.Apple) || perPage === 4, `perPage ${perPage}`)
+      }
+      assert.deepStrictEqual((await list(cid, 'a_z')).pop(), tids.Apple)
+      await topics.restore(tids.Apple)
+    })
+
+    it('pages through several deleted topics the same way in both orders', async () => {
+      const cid = await createCategory('Deleted paging')
+      const own = {}
+      for (const title of ['e', 'b', 'd', 'a', 'c']) own[title] = String(await post(cid, title))
+      await toggle('delete', own.b)
+      await toggle('delete', own.d)
+
+      const deleted = [own.b, own.d].sort((x, y) => (deletedMember(x) < deletedMember(y) ? -1 : 1))
+      for (const perPage of [1, 2, 3, 4, 5]) {
+        assert.deepStrictEqual(await list(cid, 'a_z', { perPage }), [own.a, own.c, own.e, ...deleted], `A-Z perPage ${perPage}`)
+        assert.deepStrictEqual(await list(cid, 'z_a', { perPage }), [own.e, own.c, own.a, ...deleted], `Z-A perPage ${perPage}`)
+      }
+    })
+
+    it('drops a deleted topic when it is purged', async () => {
+      await toggle('delete', tids.Zucchini)
+      await topics.purgePostsAndTopic(tids.Zucchini, adminUid)
+      await new Promise(resolve => setTimeout(resolve, 100))
+      assert.ok(!(await db.getSortedSetRange(lexSet(cid), 0, -1)).some(member => tidOfMember(member) === tids.Zucchini))
+    })
+
+    it('is indexed apart from the titles on a re-index', async () => {
+      await toggle('delete', tids['Hidden plans'])
+      await db.delete(lexSet(cid))
+      await reindex()
+
+      const members = await db.getSortedSetRange(lexSet(cid), 0, -1)
+      assert.ok(members.includes(deletedMember(tids['Hidden plans'])))
+      assert.ok(!members.includes(lexMember('Hidden plans', tids['Hidden plans'])))
+    })
+  })
+
+  describe('positions', () => {
+    let cid
+    const tids = {}
+
+    before(async () => {
+      cid = await createCategory('Positions')
+      for (const title of ['b', 'c', 'a']) tids[title] = String(await post(cid, title))
+    })
+
+    const getTids = async (start, stop, sort = 'a_z') => (await categories.getTopicIds({
+      cid, uid: userUid, start, stop, sort, query: { sort },
+    })).map(String)
+
+    it('counts negative positions back from the end, as NodeBB does', async () => {
+      assert.deepStrictEqual(await getTids(-2, -1), [tids.b, tids.c])
+      assert.deepStrictEqual(await getTids(-3, -2, 'z_a'), [tids.c, tids.b])
+      assert.deepStrictEqual(await getTids(0, -1), [tids.a, tids.b, tids.c])
+    })
+
+    it('gives nothing for positions outside the list', async () => {
+      assert.deepStrictEqual(await getTids(-40, -21), [])
+      assert.deepStrictEqual(await getTids(3e9, 3e9 + 19), [])
+      assert.deepStrictEqual(await getTids(3, 22, 'z_a'), [])
+    })
+  })
+
+  describe('other plugins', () => {
+    it('leaves a list another plugin narrowed to its own set alone', async () => {
+      const cid = await createCategory('Narrowed')
+      await post(cid, 'b hidden')
+      const shown = String(await post(cid, 'a shown'))
+      await db.sortedSetAdd(`cid:${cid}:tids:narrowed`, 1, shown)
+
+      const narrow = async (hookData) => {
+        if (String(hookData.data.cid) === String(cid)) hookData.set = `cid:${cid}:tids:narrowed`
+        return hookData
+      }
+      plugins.hooks.register('test-narrow', { hook: 'filter:categories.buildTopicsSortedSet', method: narrow, priority: 5 })
+      try {
+        assert.deepStrictEqual(await list(cid, 'a_z'), [shown])
+      } finally {
+        plugins.hooks.unregister('test-narrow', 'filter:categories.buildTopicsSortedSet', narrow)
+      }
+    })
+  })
+
+  describe('resync spacing', () => {
+    it('spaces out slow resyncs, but still drops topics the category stopped listing', async () => {
+      const from = await createCategory('Spacing from')
+      const to = await createCategory('Spacing to')
+      const here = String(await post(to, 'Already here'))
+      const tid = String(await post(from, 'Crossposted'))
+
+      // As if the last resync of `to` took a second, a moment ago.
+      lastResync.set(String(to), { at: Date.now(), took: 1000 })
+      await topics.crossposts.add(tid, to, 0)
+      assert.deepStrictEqual(await list(to, 'a_z'), [here])
+
+      lastResync.delete(String(to))
+      assert.deepStrictEqual(await list(to, 'a_z'), [here, tid])
+
+      lastResync.set(String(to), { at: Date.now(), took: 1000 })
+      await topics.crossposts.remove(tid, to, adminUid)
+      assert.deepStrictEqual(await list(to, 'a_z'), [here])
+      lastResync.delete(String(to))
+    })
+  })
+
   describe('scheduled topics', () => {
     it('are not listed for users who cannot see them', async () => {
       const cid = await createCategory('Scheduled')
@@ -240,7 +397,7 @@ describe('nodebb-plugin-category-sort-by-title', () => {
 
       assert.deepStrictEqual(await db.getSortedSetRange(lexSet(cid), 0, -1), [lexMember('Only topic', tid)])
       assert.strictEqual(await db.exists(lexSet(424242)), false)
-      assert.strictEqual(await db.get('sortbytitle'), '3.0.0')
+      assert.strictEqual(await db.get('sortbytitle'), '3.0.1')
     })
 
     it('refuses to run twice at once', async () => {
