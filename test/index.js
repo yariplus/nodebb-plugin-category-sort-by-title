@@ -7,17 +7,24 @@
 const assert = require('assert')
 const path = require('path')
 
-// Lets `require.main.require` reach NodeBB's modules when mocha is the main module.
-require(path.join(process.cwd(), 'require-main'))
+// Mocha is the main module here, and newer versions load test files without
+// one at all, so give the plugin and these tests the `nodebb.require` that
+// NodeBB sets up when it runs.
+const nodebbRoot = process.cwd()
+globalThis.nodebb = globalThis.nodebb || {
+  require: request => require(request.startsWith('.') ?
+    path.join(nodebbRoot, request) :
+    require.resolve(request, { paths: [nodebbRoot] })),
+}
 
-const db = require.main.require('./test/mocks/databasemock')
-const plugins = require.main.require('./src/plugins')
-const categories = require.main.require('./src/categories')
-const topics = require.main.require('./src/topics')
-const posts = require.main.require('./src/posts')
-const user = require.main.require('./src/user')
-const groups = require.main.require('./src/groups')
-const privileges = require.main.require('./src/privileges')
+const db = globalThis.nodebb.require('./test/mocks/databasemock')
+const plugins = globalThis.nodebb.require('./src/plugins')
+const categories = globalThis.nodebb.require('./src/categories')
+const topics = globalThis.nodebb.require('./src/topics')
+const posts = globalThis.nodebb.require('./src/posts')
+const user = globalThis.nodebb.require('./src/user')
+const groups = globalThis.nodebb.require('./src/groups')
+const privileges = globalThis.nodebb.require('./src/privileges')
 
 const pluginJson = require('../plugin.json')
 const library = require('../library')
