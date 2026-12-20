@@ -28,3 +28,5 @@ Tests run inside a NodeBB checkout that has a `test_database` in its `config.jso
 ```
 npx mocha node_modules/nodebb-plugin-category-sort-by-title/test/index.js
 ```
+
+The **Test** workflow does this on Redis, PostgreSQL and MongoDB for every pull request, and lints with `npm run lint`.

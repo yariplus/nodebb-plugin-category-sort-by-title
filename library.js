@@ -236,7 +236,6 @@ async function reconcile (cid, { checkTitles = false } = {}) {
   const add = []
   for (let i = 0; i < toCheck.length; i += 500) {
     const chunk = toCheck.slice(i, i + 500)
-    // eslint-disable-next-line no-await-in-loop
     const topics = await Topics.getTopicsFields(chunk, ['title'])
 
     chunk.forEach((tid, index) => {
@@ -249,12 +248,10 @@ async function reconcile (cid, { checkTitles = false } = {}) {
   }
 
   for (let i = 0; i < remove.length; i += 500) {
-    // eslint-disable-next-line no-await-in-loop
     await db.sortedSetRemove(set, remove.slice(i, i + 500))
   }
   for (let i = 0; i < add.length; i += 500) {
     const chunk = add.slice(i, i + 500)
-    // eslint-disable-next-line no-await-in-loop
     await db.sortedSetAdd(set, chunk.map(() => 0), chunk)
   }
 
@@ -310,22 +307,50 @@ exports.categoryBuild = async (hookData) => {
 }
 
 let reindexing = null
+const LOCK_KEY = 'sortbytitle:lock'
+const LOCK_TIMEOUT = 60 * 60 * 1000
 
+// Only one re-index at a time: `reindexing` guards this process, and a lock
+// in the database guards the others. A lock older than an hour is taken to
+// belong to a process that died.
 async function reindex () {
   if (reindexing) throw new Error('[[category-sort-by-title:admin.reindex-running]]')
 
-  // Shared between NodeBB processes, and given up after an hour in case the
-  // process that holds it dies.
-  const holders = await db.incrObjectField('sortbytitle:lock', 'holders')
-  if (holders !== 1) throw new Error('[[category-sort-by-title:admin.reindex-running]]')
-  await db.pexpire('sortbytitle:lock', 60 * 60 * 1000)
+  reindexing = (async () => {
+    await acquireLock()
+    try {
+      await runReindex()
+    } finally {
+      await db.delete(LOCK_KEY)
+    }
+  })()
 
-  reindexing = runReindex().finally(async () => {
+  try {
+    return await reindexing
+  } finally {
     reindexing = null
-    await db.delete('sortbytitle:lock')
-  })
+  }
+}
 
-  return reindexing
+async function acquireLock (retry = true) {
+  const holders = await db.incrObjectField(LOCK_KEY, 'holders')
+  if (holders === 1) {
+    await db.setObjectField(LOCK_KEY, 'startedAt', Date.now())
+    return
+  }
+
+  const startedAt = parseInt(await db.getObjectField(LOCK_KEY, 'startedAt'), 10)
+  if (!startedAt) {
+    // Taken a moment ago by another process, or by one that died before it
+    // could say when: either way it times out an hour from now.
+    await db.setObjectField(LOCK_KEY, 'startedAt', Date.now())
+  } else if (retry && Date.now() - startedAt > LOCK_TIMEOUT) {
+    winston.warn('[sort-by-title] Taking over a re-index lock that is over an hour old.')
+    await db.delete(LOCK_KEY)
+    return acquireLock(false)
+  }
+
+  throw new Error('[[category-sort-by-title:admin.reindex-running]]')
 }
 
 async function runReindex () {
@@ -362,7 +387,6 @@ async function runReindex () {
   let added = 0
   let removed = 0
   for (const cid of cids) {
-    // eslint-disable-next-line no-await-in-loop
     const result = await reconcile(cid, { checkTitles: true })
     added += result.added
     removed += result.removed

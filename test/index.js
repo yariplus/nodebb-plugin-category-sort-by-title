@@ -2,24 +2,29 @@
 
 // Run from a NodeBB checkout that has this plugin in node_modules and a
 // `test_database` in config.json:
-//   npx mocha node_modules/nodebb-plugin-category-sort-by-title/test
-
-/* eslint-env mocha */
+//   npx mocha node_modules/nodebb-plugin-category-sort-by-title/test/index.js
 
 const assert = require('assert')
 const path = require('path')
 
-// Lets `require.main.require` reach NodeBB's modules when mocha is the main module.
-require(path.join(process.cwd(), 'require-main'))
+// Mocha is the main module here, and newer versions load test files without
+// one at all, so give the plugin and these tests the `nodebb.require` that
+// NodeBB sets up when it runs.
+const nodebbRoot = process.cwd()
+globalThis.nodebb = globalThis.nodebb || {
+  require: request => require(request.startsWith('.') ?
+    path.join(nodebbRoot, request) :
+    require.resolve(request, { paths: [nodebbRoot] })),
+}
 
-const db = require.main.require('./test/mocks/databasemock')
-const plugins = require.main.require('./src/plugins')
-const categories = require.main.require('./src/categories')
-const topics = require.main.require('./src/topics')
-const posts = require.main.require('./src/posts')
-const user = require.main.require('./src/user')
-const groups = require.main.require('./src/groups')
-const privileges = require.main.require('./src/privileges')
+const db = globalThis.nodebb.require('./test/mocks/databasemock')
+const plugins = globalThis.nodebb.require('./src/plugins')
+const categories = globalThis.nodebb.require('./src/categories')
+const topics = globalThis.nodebb.require('./src/topics')
+const posts = globalThis.nodebb.require('./src/posts')
+const user = globalThis.nodebb.require('./src/user')
+const groups = globalThis.nodebb.require('./src/groups')
+const privileges = globalThis.nodebb.require('./src/privileges')
 
 const pluginJson = require('../plugin.json')
 const library = require('../library')
@@ -58,7 +63,6 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     const { topic_count: count } = await categories.getCategoryFields(cid, ['topic_count'])
     const seen = []
     for (let start = 0; start < count + perPage; start += perPage) {
-      // eslint-disable-next-line no-await-in-loop
       const tids = await categories.getTopicIds({
         cid, uid, start, stop: start + perPage - 1, sort, query: { sort },
       })
@@ -102,7 +106,6 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     before(async () => {
       cid = await createCategory('Sort test')
       for (const title of titles) {
-        // eslint-disable-next-line no-await-in-loop
         tids[title] = String(await post(cid, title))
       }
     })
@@ -124,7 +127,6 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       await topics.tools.pin(tids.Zebra, adminUid)
 
       for (const perPage of [1, 2, 3, 4, 20]) {
-        // eslint-disable-next-line no-await-in-loop
         const listed = await titlesOf(await list(cid, 'a_z', { perPage }))
         assert.deepStrictEqual(listed.slice(2), ['Apple', 'Apple 2', 'Apple pie', 'banana', 'date', 'Éclair', 'fig'], `perPage ${perPage}`)
         assert.deepStrictEqual([...listed.slice(0, 2)].sort(), ['Zebra', 'cherry'])
@@ -221,6 +223,15 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       await assert.rejects(reindex(), /reindex-running/)
       await first
     })
+
+    it('waits for a lock held by another process, and takes over one that is over an hour old', async () => {
+      await db.setObject('sortbytitle:lock', { holders: 1, startedAt: Date.now() })
+      await assert.rejects(reindex(), /reindex-running/)
+
+      await db.setObject('sortbytitle:lock', { holders: 2, startedAt: Date.now() - 2 * 60 * 60 * 1000 })
+      await reindex()
+      assert.strictEqual(await db.exists('sortbytitle:lock'), false)
+    })
   })
 
   describe('sort menu', () => {
@@ -232,7 +243,6 @@ describe('nodebb-plugin-category-sort-by-title', () => {
 
     it('does not when a tag or author filter keeps the default order', async () => {
       for (const query of [{ sort: 'a_z', tag: 'foo' }, { sort: 'a_z', author: 'bar' }]) {
-        // eslint-disable-next-line no-await-in-loop
         const { templateData } = await library.categoryBuild({ req: { query }, templateData: { sortOption: 'recently_replied' } })
         assert.strictEqual(templateData.sortOption, 'recently_replied')
       }
