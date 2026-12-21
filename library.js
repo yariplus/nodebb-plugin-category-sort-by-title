@@ -59,10 +59,13 @@ const deletedMember = tid => `${DELETED_KEY}00${tid}`
 // The member a topic should have, from its `title` and `deleted` fields.
 const memberOf = (topic, tid) => (topic && topic.deleted ? deletedMember(tid) : lexMember(topic && topic.title, tid))
 
-// Members written before 3.0.0 were `<slug>:<tid>`. They are replaced on the
-// first start, but until then they should still give the right tid.
+// Members written before 3.0.0 were `<slug>:<tid>`. They are replaced by the
+// re-index on the first start, or as soon as someone opens their category. The
+// newer ones never hold a colon: they are hex and a tid (a number or a UUID).
+const isOldMember = member => member.includes(':')
+
 const tidOfMember = (member) => {
-  const match = MEMBER_PATTERN.exec(member)
+  const match = isOldMember(member) ? null : MEMBER_PATTERN.exec(member)
   return match ? match[1] : member.slice(member.lastIndexOf(':') + 1)
 }
 
@@ -102,11 +105,26 @@ exports.init = async ({ router }) => {
 
   if (!nconf.get('runJobs')) return
 
-  // Don't await this, so big forums can start right away. The old index
-  // still works in the meantime.
-  db.get('sortbytitle').then((version) => {
-    if (version !== INDEX_VERSION) return reindex()
-  }).catch(logError)
+  // Don't await this, so big forums can start right away. A category opened in
+  // the meantime has its own index rebuilt first, see getTitleSortedTids.
+  reindexIfOutdated().catch(logError)
+}
+
+// A lock left by a process that stopped halfway through a re-index lasts an
+// hour, so look again later instead of leaving the index for the next restart.
+const LOCKED_RETRY = 10 * 60 * 1000
+
+async function reindexIfOutdated () {
+  if (await db.get('sortbytitle') === INDEX_VERSION) return
+
+  try {
+    await reindex()
+  } catch (err) {
+    if (err.message !== REINDEX_RUNNING) throw err
+
+    winston.info('[sort-by-title] Another re-index holds the lock. Checking again in 10 minutes.')
+    setTimeout(() => reindexIfOutdated().catch(logError), LOCKED_RETRY).unref()
+  }
 }
 
 // The sets NodeBB itself lists a category's topics from, one per sort.
@@ -172,10 +190,21 @@ exports.getTopicIds = async (hookData) => {
 // Stale members are fixed and the range read again; whatever is still stale
 // then is left out.
 async function getTitleSortedTids (cid, sort, start, stop) {
-  const range = toRange(start, stop, await ensureInSync(cid))
+  let range = toRange(start, stop, await ensureInSync(cid))
   if (!range) return []
 
   let members = await readTitleRange(cid, sort, range)
+
+  // An index from before 3.0.0 that the re-index hasn't reached yet. Fixing
+  // only this page's members would move them elsewhere in the order and leave
+  // the page empty, so rebuild the whole category.
+  if (members.some(isOldMember)) {
+    await reconcileOnce(cid)
+    range = toRange(start, stop, await db.sortedSetCard(lexSet(cid)))
+    if (!range) return []
+    members = await readTitleRange(cid, sort, range)
+  }
+
   let checks = await checkMembers(cid, members)
 
   if (checks.some(check => check !== true)) {
@@ -297,8 +326,8 @@ async function reconcileOnce (cid) {
 
 // Make a category's index hold exactly the topics in `cid:<cid>:tids`. With
 // `checkTitles`, every member is also checked against its topic's current
-// title and deleted state; otherwise only the topics that are missing are
-// looked up.
+// title and deleted state; otherwise only the topics that are missing, or
+// indexed in the old format, are looked up.
 async function reconcile (cid, { checkTitles = false } = {}) {
   const set = lexSet(cid)
   const [tids, members] = await Promise.all([
@@ -312,7 +341,7 @@ async function reconcile (cid, { checkTitles = false } = {}) {
 
   members.forEach((member) => {
     const tid = tidOfMember(member)
-    if (!listed.has(tid)) {
+    if (isOldMember(member) || !listed.has(tid)) {
       remove.push(member)
     } else {
       if (!membersOf.has(tid)) membersOf.set(tid, [])
@@ -398,6 +427,7 @@ exports.categoryBuild = async (hookData) => {
 }
 
 let reindexing = null
+const REINDEX_RUNNING = '[[category-sort-by-title:admin.reindex-running]]'
 const LOCK_KEY = 'sortbytitle:lock'
 const LOCK_TIMEOUT = 60 * 60 * 1000
 
@@ -405,7 +435,7 @@ const LOCK_TIMEOUT = 60 * 60 * 1000
 // the database covers any others. A lock over an hour old is assumed to be
 // from a process that crashed.
 async function reindex () {
-  if (reindexing) throw new Error('[[category-sort-by-title:admin.reindex-running]]')
+  if (reindexing) throw new Error(REINDEX_RUNNING)
 
   reindexing = (async () => {
     await acquireLock()
@@ -441,7 +471,7 @@ async function acquireLock (retry = true) {
     return acquireLock(false)
   }
 
-  throw new Error('[[category-sort-by-title:admin.reindex-running]]')
+  throw new Error(REINDEX_RUNNING)
 }
 
 async function runReindex () {

@@ -92,6 +92,7 @@ describe('nodebb-plugin-category-sort-by-title', () => {
 
     it('reads the tid of members written by 2.x', () => {
       assert.strictEqual(tidOfMember('some-title:42'), '42')
+      assert.strictEqual(tidOfMember('1200-things:42'), '42')
       assert.strictEqual(tidOfMember(lexMember('', 7)), '7')
       assert.strictEqual(tidOfMember(lexMember('x', 'a0b1-uuid')), 'a0b1-uuid')
       assert.strictEqual(tidOfMember(lexMember('some: title', 42)), '42')
@@ -206,6 +207,22 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       assert.ok(!listed.includes(secret))
       assert.deepStrictEqual(await titlesOf(listed), ['Other', 'Visible'])
       assert.ok(!(await db.getSortedSetRange(lexSet(open), 0, -1)).some(member => tidOfMember(member) === secret))
+    })
+
+    it('lists full pages from an index written by 2.x that is not re-indexed yet', async () => {
+      const cid = await createCategory('Old index')
+      const titles = ['Zebra', '1200 things', 'Apple', 'Banana', 'Fig', 'Éclair']
+      const tids = []
+      for (const title of titles) tids.push(await post(cid, title))
+
+      const sorted = ['1200 things', 'Apple', 'Banana', 'Éclair', 'Fig', 'Zebra']
+      for (const [sort, wanted] of [['a_z', sorted], ['z_a', [...sorted].reverse()]]) {
+        const slugs = await topics.getTopicsFields(tids, ['slug'])
+        await db.delete(lexSet(cid))
+        await db.sortedSetAdd(lexSet(cid), tids.map(() => 0), tids.map((tid, i) => `${slugs[i].slug.split('/')[1]}:${tid}`))
+
+        assert.deepStrictEqual(await titlesOf(await list(cid, sort, { perPage: 2 })), wanted)
+      }
     })
 
     it('ignores a sort given as an array', async () => {
