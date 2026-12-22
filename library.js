@@ -353,13 +353,37 @@ async function repairMembers (cid, members, checks) {
   const stale = members.filter((member, index) => checks[index] !== true)
   const wanted = checks.filter(check => typeof check === 'string')
 
-  await db.sortedSetRemove(set, stale)
+  await removeMembers(set, stale)
   if (!wanted.length) return
 
   // Only if it is still listed there; it may have moved since it was read.
   const listed = await db.isSortedSetMembers(`cid:${cid}:tids`, wanted.map(tidOfMember))
-  const add = wanted.filter((member, index) => listed[index])
-  if (add.length) await db.sortedSetAdd(set, add.map(() => 0), add)
+  await addMembers(set, wanted.filter((member, index) => listed[index]))
+}
+
+// PostgreSQL stops one of two writes that are waiting for each other, which can
+// happen when two NodeBB processes correct the same entries. Writing them again
+// gives the same result, so the reader doesn't have to see an error for it.
+const DEADLOCK = '40P01'
+
+async function writeIndex (write) {
+  for (let tries = 1; ; tries++) {
+    try {
+      return await write()
+    } catch (err) {
+      if (err.code !== DEADLOCK || tries === 3) throw err
+    }
+  }
+}
+
+async function addMembers (set, members) {
+  if (members.length) await writeIndex(() => db.sortedSetAdd(set, members.map(() => 0), members))
+}
+
+async function removeMembers (set, members) {
+  for (let i = 0; i < members.length; i += 500) {
+    await writeIndex(() => db.sortedSetRemove(set, members.slice(i, i + 500)))
+  }
 }
 
 // Some changes happen without any plugin hook firing: crossposts, pins
@@ -447,7 +471,23 @@ async function reconcileOnce (cid, checkTitles = false) {
 // `checkTitles`, every member is also checked against its topic's current
 // title and deleted state; otherwise only the topics that are missing, or
 // indexed in the old format, are looked up.
-async function reconcile (cid, { checkTitles = false } = {}) {
+//
+// Checks of the same category run one after another. Side by side they would
+// remove the same entries, which PostgreSQL can end with an error.
+const lastCheck = new Map()
+
+function reconcile (cid, options) {
+  const key = String(cid)
+  const run = () => reconcileNow(cid, options)
+  const check = (lastCheck.get(key) || Promise.resolve()).then(run, run)
+  const done = () => lastCheck.get(key) === check && lastCheck.delete(key)
+
+  lastCheck.set(key, check)
+  check.then(done, done)
+  return check
+}
+
+async function reconcileNow (cid, { checkTitles = false } = {}) {
   const set = lexSet(cid)
   const [tids, members] = await Promise.all([
     isSortable(cid) ? db.getSortedSetRange(`cid:${cid}:tids`, 0, -1) : [],
@@ -457,10 +497,13 @@ async function reconcile (cid, { checkTitles = false } = {}) {
   const listed = new Set(tids.map(String))
   const membersOf = new Map()
   const unlisted = []
+  const outdated = []
 
   members.forEach((member) => {
     const tid = tidOfMember(member)
-    if (isOldMember(member) || !listed.has(tid)) {
+    if (isOldMember(member)) {
+      outdated.push(member)
+    } else if (!listed.has(tid)) {
       unlisted.push(member)
     } else {
       if (!membersOf.has(tid)) membersOf.set(tid, [])
@@ -474,11 +517,10 @@ async function reconcile (cid, { checkTitles = false } = {}) {
 
   let added = 0
   let removed = 0
+  // Add first, so that a page read in between isn't short of topics.
   const write = async (remove, add) => {
-    for (let i = 0; i < remove.length; i += 500) {
-      await db.sortedSetRemove(set, remove.slice(i, i + 500))
-    }
-    if (add.length) await db.sortedSetAdd(set, add.map(() => 0), add)
+    await addMembers(set, add)
+    await removeMembers(set, remove)
     added += add.length
     removed += remove.length
   }
@@ -502,6 +544,10 @@ async function reconcile (cid, { checkTitles = false } = {}) {
     })
     await write(wrong, add)
   }
+
+  // After an upgrade these are the whole index, so they stay until every topic
+  // has its new entry.
+  await write(outdated, [])
 
   return { added, removed }
 }
@@ -527,12 +573,12 @@ async function syncTopic (tid, cids, topic, oldMembers) {
     const set = lexSet(cid)
     const listed = await db.isSortedSetMember(`cid:${cid}:tids`, tid)
 
-    if (old.length) await db.sortedSetRemove(set, old)
+    await removeMembers(set, old)
 
     if (listed) {
-      await db.sortedSetAdd(set, 0, wanted)
+      await addMembers(set, [wanted])
     } else {
-      await db.sortedSetRemove(set, wanted)
+      await removeMembers(set, [wanted])
     }
   }))
 }
@@ -697,7 +743,7 @@ async function updateTopic (tid, { oldTitle, fromCid } = {}) {
 exports.topicsPurge = async ({ topics }) => {
   await Promise.all((topics || [])
     .filter(topic => topic && topic.tid && isSortable(topic.cid))
-    .map(topic => db.sortedSetRemove(lexSet(topic.cid), [...membersOfTitle(topic.title, topic.tid), deletedMember(topic.tid)])))
+    .map(topic => removeMembers(lexSet(topic.cid), [...membersOfTitle(topic.title, topic.tid), deletedMember(topic.tid)])))
 }
 
 exports.categoryDelete = async ({ cid }) => {
