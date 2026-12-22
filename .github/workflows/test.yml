@@ -23,6 +23,8 @@ jobs:
 
       - run: npm run lint
 
+      - run: node .github/check-package.js
+
   test:
     name: Test on ${{ matrix.database }}
     runs-on: ubuntu-latest
