@@ -1,0 +1,3 @@
+{
+  "test": ["npx", "--yes", "mocha@11", "node_modules/nodebb-plugin-category-sort-by-title/test/index.js"]
+}
