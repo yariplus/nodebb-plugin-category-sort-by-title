@@ -285,6 +285,33 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       assert.ok(lastResync.get(String(cid)).took < 400, String(lastResync.get(String(cid)).took))
     })
 
+    it('keep a topic posted while they read the category', async () => {
+      const cid = await createCategory('Check posted')
+      const first = String(await post(cid, 'first'))
+      await indexOf(cid)
+
+      const read = db.getSortedSetRange
+      const keys = [lexSet(cid), `cid:${cid}:tids`]
+      let reads = 0
+      let second
+      db.getSortedSetRange = async (...args) => {
+        // Whichever is asked for last gets there after the new topic.
+        if (keys.includes(args[0]) && ++reads === keys.length) {
+          db.getSortedSetRange = read
+          await sleep(100)
+          second = String(await post(cid, 'second'))
+          await sleep(100)
+        }
+        return read.apply(db, args)
+      }
+      try {
+        await library._internals.reconcile(cid, { checkTitles: true })
+      } finally {
+        db.getSortedSetRange = read
+      }
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('first', first), lexMember('second', second)].sort())
+    })
+
     it('see a topic restored while they run', async () => {
       const cid = await createCategory('Check restored')
       const tid = String(await post(cid, 'aaa'))

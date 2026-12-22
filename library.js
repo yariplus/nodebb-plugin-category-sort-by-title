@@ -504,10 +504,10 @@ function reconcile (cid, options) {
 async function reconcileNow (cid, { checkTitles = false } = {}) {
   const started = Date.now()
   const set = lexSet(cid)
-  const [tids, members] = await Promise.all([
-    isSortable(cid) ? db.getSortedSetRange(`cid:${cid}:tids`, 0, -1) : [],
-    db.getSortedSetRange(set, 0, -1),
-  ])
+  // The index first: a topic is listed in the category before it is indexed, so
+  // one posted between the two can't look like it is no longer listed.
+  const members = await db.getSortedSetRange(set, 0, -1)
+  const tids = isSortable(cid) ? await db.getSortedSetRange(`cid:${cid}:tids`, 0, -1) : []
 
   const listed = new Set(tids.map(String))
   const membersOf = new Map()
