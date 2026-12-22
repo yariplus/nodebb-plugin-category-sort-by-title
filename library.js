@@ -59,6 +59,12 @@ const deletedMember = tid => `${DELETED_KEY}00${tid}`
 // The member a topic should have, from its `title` and `deleted` fields.
 const memberOf = (topic, tid) => (topic && topic.deleted ? deletedMember(tid) : lexMember(topic && topic.title, tid))
 
+// The member for a tid that `cid:<cid>:tids` lists. NodeBB can leave the tid of a
+// purged topic there. Those are indexed last, like deleted topics, and NodeBB
+// drops them from the page. Leaving them out would keep the counts apart, and
+// so resync the index on every read.
+const listedMember = (topic, tid) => (topic && topic.tid ? memberOf(topic, tid) : deletedMember(tid))
+
 // Members written before 3.0.0 were `<slug>:<tid>`. They are replaced by the
 // re-index on the first start, or as soon as someone opens their category. The
 // newer ones never hold a colon: they are hex and a tid (a number or a UUID).
@@ -261,10 +267,9 @@ async function checkMembers (cid, members) {
   ])
 
   return members.map((member, index) => {
-    const topic = topics[index]
-    if (!listed[index] || !topic || !topic.tid) return null
+    if (!listed[index]) return null
 
-    const wanted = memberOf(topic, tids[index])
+    const wanted = listedMember(topics[index], tids[index])
     return member === wanted || wanted
   })
 }
@@ -356,10 +361,10 @@ async function reconcile (cid, { checkTitles = false } = {}) {
   const add = []
   for (let i = 0; i < toCheck.length; i += 500) {
     const chunk = toCheck.slice(i, i + 500)
-    const topics = await Topics.getTopicsFields(chunk, ['title', 'deleted'])
+    const topics = await Topics.getTopicsFields(chunk, ['tid', 'title', 'deleted'])
 
     chunk.forEach((tid, index) => {
-      const wanted = memberOf(topics[index], tid)
+      const wanted = listedMember(topics[index], tid)
       const current = membersOf.get(tid) || []
 
       current.filter(member => member !== wanted).forEach(member => remove.push(member))

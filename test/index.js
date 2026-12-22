@@ -225,6 +225,25 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       }
     })
 
+    it('settles when the category still lists a purged topic', async () => {
+      const cid = await createCategory('Leftover')
+      const apple = String(await post(cid, 'Apple'))
+      const zebra = String(await post(cid, 'Zebra'))
+      await db.sortedSetAdd(`cid:${cid}:tids`, Date.now(), 987654)
+
+      for (const [sort, wanted] of [['a_z', [apple, zebra]], ['z_a', [zebra, apple]]]) {
+        const tids = await categories.getTopicIds({ cid, uid: userUid, start: 0, stop: 1, sort, query: { sort } })
+        assert.deepStrictEqual(tids.map(String), wanted)
+
+        await list(cid, sort)
+        assert.strictEqual(await db.sortedSetCard(lexSet(cid)), 3)
+      }
+
+      lastResync.delete(String(cid))
+      await list(cid, 'a_z')
+      assert.ok(!lastResync.has(String(cid)), 'resynced again')
+    })
+
     it('ignores a sort given as an array', async () => {
       const { templateData } = await library.categoryBuild({ req: { query: { sort: ['a_z'] } }, templateData: { sortOption: 'recently_replied' } })
       assert.strictEqual(templateData.sortOption, 'recently_replied')
