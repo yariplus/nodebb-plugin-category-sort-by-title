@@ -252,6 +252,39 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       lastResync.delete(String(cid))
     })
 
+    it('do not count the wait for another check as time they took, nor repeat that one', async () => {
+      const from = await createCategory('Check waiting from')
+      const cid = await createCategory('Check waiting')
+      const titles = ['b', 'c', 'd']
+      for (const title of titles) await post(cid, title)
+      const crossposted = await post(from, 'a')
+      await firstPage(cid)
+      limits.smallCategory = 2
+      lastTitleCheck.delete(String(cid))
+      lastResync.delete(String(cid))
+
+      // Only the check of all titles reads this many topics.
+      const read = db.getObjectsFields
+      let checks = 0
+      db.getObjectsFields = async (...args) => {
+        if (args[0].length >= titles.length) {
+          checks++
+          await sleep(500)
+        }
+        return read.apply(db, args)
+      }
+      try {
+        await firstPage(cid)
+        await topics.crossposts.add(crossposted, cid, 0)
+        assert.deepStrictEqual(await firstPage(cid), ['a', 'b'])
+        await sleep(100)
+        assert.strictEqual(checks, 1)
+      } finally {
+        db.getObjectsFields = read
+      }
+      assert.ok(lastResync.get(String(cid)).took < 400, String(lastResync.get(String(cid)).took))
+    })
+
     it('see a topic restored while they run', async () => {
       const cid = await createCategory('Check restored')
       const tid = String(await post(cid, 'aaa'))
@@ -284,6 +317,8 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     const { reconcile } = library._internals
     const count = 1200
     const { sortedSetRemove, sortedSetAdd, getSortedSetRange } = db
+    // Topics posted first come last in the alphabet.
+    const titleOf = tid => `topic ${90000000 - tid}`
     let cid
     let wanted
 
@@ -291,10 +326,10 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       cid = await createCategory('Written by 2.x')
       const tids = Array.from({ length: count }, (_, i) => (cid * 10000) + 6000000 + i)
       const scores = tids.map(() => 0)
-      await db.setObjectBulk(tids.map(tid => [`topic:${tid}`, { tid, cid, title: `topic ${tid}`, deleted: 0 }]))
+      await db.setObjectBulk(tids.map(tid => [`topic:${tid}`, { tid, cid, title: titleOf(tid), deleted: 0 }]))
       await db.sortedSetAdd(`cid:${cid}:tids`, tids, tids)
-      await db.sortedSetAdd(lexSet(cid), scores, tids.map(tid => `topic-${tid}:${tid}`))
-      wanted = tids.map(tid => lexMember(`topic ${tid}`, tid)).sort()
+      await db.sortedSetAdd(lexSet(cid), scores, tids.map(tid => `${titleOf(tid).replace(' ', '-')}:${tid}`))
+      wanted = tids.map(tid => lexMember(titleOf(tid), tid)).sort()
     })
 
     afterEach(() => Object.assign(db, { sortedSetRemove, sortedSetAdd, getSortedSetRange }))
@@ -323,6 +358,33 @@ describe('nodebb-plugin-category-sort-by-title', () => {
 
       assert.ok(Math.min(...sizes) >= count, sizes.join())
       assert.deepStrictEqual(await indexOf(cid), wanted)
+    })
+
+    it('are waited for by a page read halfway through', async () => {
+      const usual = limits.smallCategory
+      limits.smallCategory = 0
+      // As if the counts were compared just before the check began to write.
+      lastTitleCheck.set(String(cid), Date.now())
+      lastResync.set(String(cid), { at: Date.now(), took: 60 * 1000 })
+
+      let check
+      await new Promise((resolve, reject) => {
+        db.sortedSetAdd = async (...args) => {
+          await sortedSetAdd.apply(db, args)
+          resolve()
+          await sleep(100)
+        }
+        check = reconcile(cid, { checkTitles: true })
+        check.catch(reject)
+      })
+      try {
+        const page = await categories.getTopicIds({ cid, uid: userUid, start: 0, stop: 4, sort: 'a_z', query: { sort: 'a_z' } })
+        assert.deepStrictEqual(page.map(String), wanted.slice(0, 5).map(tidOfMember))
+      } finally {
+        await check
+        limits.smallCategory = usual
+        lastResync.delete(String(cid))
+      }
     })
 
     it('write again what PostgreSQL stopped, but not for ever', async () => {
@@ -614,8 +676,32 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       assert.ok(!lastResync.has(String(cid)), 'resynced again')
     })
 
-    it('ignores a sort given as an array', async () => {
-      const { templateData } = await library.categoryBuild({ req: { query: { sort: ['a_z'] } }, templateData: { sortOption: 'recently_replied' } })
+    it('goes by the last sort when the address has several, like the topics loaded on scrolling down', async () => {
+      const cid = await createCategory('Two sorts')
+      for (const title of ['d', 'b', 'e', 'a', 'c']) await post(cid, title)
+      const api = globalThis.nodebb.require('./src/api')
+      const settings = await user.getSettings(userUid)
+      const alphabet = ['a', 'b', 'c', 'd', 'e']
+
+      for (const [sorts, expected] of [
+        [['a_z', 'z_a'], [...alphabet].reverse()],
+        [['most_posts', 'a_z'], alphabet],
+        [['a_z', 'recently_replied'], ['c', 'a', 'e', 'b', 'd']],
+      ]) {
+        const last = sorts[1]
+        const first = await categories.getCategoryById({
+          uid: userUid, cid, start: 0, stop: 1, sort: 'recently_replied', settings, query: { sort: sorts },
+        })
+        const next = await api.categories.getTopics({ uid: userUid }, { cid, after: 2, direction: 1, query: { sort: last }, categoryTopicSort: last })
+        assert.deepStrictEqual([...first.topics, ...next.topics].map(topic => topic.title), expected, sorts.join())
+
+        const { templateData } = await library.categoryBuild({ req: { uid: userUid, query: { sort: sorts } }, templateData: { sortOption: 'recently_replied' } })
+        assert.strictEqual(templateData.sortOption, last)
+      }
+    })
+
+    it('ignores a sort that is not text', async () => {
+      const { templateData } = await library.categoryBuild({ req: { query: { sort: { a: 'a_z' } } }, templateData: { sortOption: 'recently_replied' } })
       assert.strictEqual(templateData.sortOption, 'recently_replied')
     })
   })

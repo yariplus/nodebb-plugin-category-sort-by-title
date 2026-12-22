@@ -104,8 +104,12 @@ const tidOfMember = (member) => {
 // The world page (cid -1) lists the user's own inbox, not a category.
 const isSortable = cid => cid !== undefined && cid !== null && String(cid) !== '-1'
 
-// A query string can also give an array, which `hasOwn` would accept.
+// A query string can also give an object, which `hasOwn` would accept.
 const isTitleSort = sort => typeof sort === 'string' && Object.hasOwn(SORTS, sort)
+
+// An address can hold more than one sort. The topics loaded on scrolling down
+// only get the last of them, so the page goes by that one too.
+const sortInQuery = query => (query ? [query.sort].flat().pop() : undefined)
 
 // The title sort a list was asked for, or null for one of NodeBB's own sorts.
 // NodeBB replaces a sort in the query that it doesn't know with a default, so
@@ -117,7 +121,7 @@ const isTitleSort = sort => typeof sort === 'string' && Object.hasOwn(SORTS, sor
 // drops it from the category page, but not from the topics loaded on scrolling
 // down, and the two together left topics out. Follow it in both.
 const titleSort = ({ query, settings, sort, isPage }) => {
-  const asked = query && query.sort
+  const asked = sortInQuery(query)
   if (asked) return isTitleSort(asked) ? asked : null
   if (isPage && settings && isTitleSort(settings.categoryTopicSort)) return settings.categoryTopicSort
   return isTitleSort(sort) ? sort : null
@@ -263,8 +267,9 @@ async function getTitleSortedTids (cid, sort, start, stop) {
 
   // An index from before 3.0.0 that the re-index hasn't reached yet. Fixing
   // only this page's members would move them elsewhere in the order and leave
-  // the page empty, so rebuild the whole category.
-  if (members.some(isOldMember)) {
+  // the page empty, so rebuild the whole category. Halfway through that the
+  // page can hold nothing but new members, though not yet the right ones.
+  if (members.some(isOldMember) || upgrading.has(String(cid))) {
     await reconcileOnce(cid, true)
     range = toRange(start, stop, await db.sortedSetCard(lexSet(cid)))
     if (!range) return []
@@ -409,20 +414,25 @@ const limits = {
 async function ensureInSync (cid) {
   const [indexed, listed] = await db.sortedSetsCard([lexSet(cid), `cid:${cid}:tids`])
   const isSmall = listed <= limits.smallCategory
-  const titlesDue = Date.now() - (lastTitleCheck.get(String(cid)) || 0) > (isSmall ? limits.checkEvery : limits.checkTitlesEvery)
+  const areTitlesDue = () => Date.now() - (lastTitleCheck.get(String(cid)) || 0) > (isSmall ? limits.checkEvery : limits.checkTitlesEvery)
+  const isDue = isSmall && areTitlesDue()
   const isOff = indexed !== listed && !resyncedWithin(cid, RESYNC_SPACING)
 
-  if (isSmall && titlesDue) {
+  if (isDue) {
     await reconcileOnce(cid, true)
   } else if (isOff) {
     await reconcileOnce(cid)
   }
 
-  if (!isSmall && (titlesDue || !resyncedWithin(cid, CHECK_SPACING, limits.checkEvery))) {
-    reconcileOnce(cid, titlesDue).catch(logError)
+  if (!isSmall) {
+    // Asked only now: the wait above may have been for a check of the titles.
+    const checkTitles = areTitlesDue()
+    if (checkTitles || !resyncedWithin(cid, CHECK_SPACING, limits.checkEvery)) {
+      reconcileOnce(cid, checkTitles).catch(logError)
+    }
   }
 
-  return (isSmall && titlesDue) || isOff ? db.sortedSetCard(lexSet(cid)) : indexed
+  return isDue || isOff ? db.sortedSetCard(lexSet(cid)) : indexed
 }
 
 // A resync reads every topic id in the category. Any member can change the
@@ -455,12 +465,11 @@ async function reconcileOnce (cid, checkTitles = false) {
   const running = syncKey(cid, checkTitles)
 
   if (!syncing.has(running)) {
-    const started = Date.now()
-    syncing.set(running, reconcile(cid, { checkTitles }).then(() => {
+    syncing.set(running, reconcile(cid, { checkTitles }).then(({ took }) => {
       if (checkTitles) {
         lastTitleCheck.set(key, Date.now())
       } else {
-        lastResync.set(key, { at: Date.now(), took: Date.now() - started })
+        lastResync.set(key, { at: Date.now(), took })
       }
     }).finally(() => syncing.delete(running)))
   }
@@ -475,12 +484,17 @@ async function reconcileOnce (cid, checkTitles = false) {
 // Checks of the same category run one after another. Side by side they would
 // remove the same entries, which PostgreSQL can end with an error.
 const lastCheck = new Map()
+// The categories whose check is replacing members written before 3.0.0.
+const upgrading = new Set()
 
 function reconcile (cid, options) {
   const key = String(cid)
   const run = () => reconcileNow(cid, options)
   const check = (lastCheck.get(key) || Promise.resolve()).then(run, run)
-  const done = () => lastCheck.get(key) === check && lastCheck.delete(key)
+  const done = () => {
+    upgrading.delete(key)
+    if (lastCheck.get(key) === check) lastCheck.delete(key)
+  }
 
   lastCheck.set(key, check)
   check.then(done, done)
@@ -488,6 +502,7 @@ function reconcile (cid, options) {
 }
 
 async function reconcileNow (cid, { checkTitles = false } = {}) {
+  const started = Date.now()
   const set = lexSet(cid)
   const [tids, members] = await Promise.all([
     isSortable(cid) ? db.getSortedSetRange(`cid:${cid}:tids`, 0, -1) : [],
@@ -510,6 +525,8 @@ async function reconcileNow (cid, { checkTitles = false } = {}) {
       membersOf.get(tid).push(member)
     }
   })
+
+  if (outdated.length) upgrading.add(String(cid))
 
   const toCheck = checkTitles ?
     [...listed] :
@@ -549,7 +566,8 @@ async function reconcileNow (cid, { checkTitles = false } = {}) {
   // has its new entry.
   await write(outdated, [])
 
-  return { added, removed }
+  // Without the time spent waiting for another check.
+  return { added, removed, took: Date.now() - started }
 }
 
 // The categories a topic is listed in: its own and those it is crossposted to.
@@ -591,7 +609,7 @@ exports.categoryBuild = async (hookData) => {
 
   const { query } = req
   // Only needed when the query doesn't say. NodeBB caches these.
-  const settings = query && query.sort ? null : await User.getSettings(req.uid)
+  const settings = sortInQuery(query) ? null : await User.getSettings(req.uid)
   // NodeBB takes some saved title sorts as they are, with a label it has no
   // translation for. Older versions only set the label.
   const saved = Object.keys(SORTS).find(name => templateData.sortOption === name ||
@@ -747,7 +765,7 @@ exports.topicsPurge = async ({ topics }) => {
 }
 
 exports.categoryDelete = async ({ cid }) => {
-  await db.delete(lexSet(cid))
+  await writeIndex(() => db.delete(lexSet(cid)))
 }
 
 exports.adminBuild = async (header) => {
