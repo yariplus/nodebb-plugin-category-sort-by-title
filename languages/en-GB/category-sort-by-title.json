@@ -7,5 +7,6 @@
 	"admin.reindex": "Re-index Topics",
 	"admin.reindexing": "Re-indexing topics...",
 	"admin.reindex-done": "Re-index complete, took %1 seconds.",
-	"admin.reindex-running": "A re-index is already running."
+	"admin.reindex-running": "A re-index is already running.",
+	"admin.reindex-lost": "The connection was lost during the re-index. If the title order looks wrong, re-index again in a few minutes."
 }

@@ -13,6 +13,7 @@
     { "hook": "action:topic.move", "method": "topicMove" },
     { "hook": "action:topic.delete", "method": "topicDelete" },
     { "hook": "action:topic.restore", "method": "topicRestore" },
+    { "hook": "action:topic.merge", "method": "topicMerge" },
     { "hook": "action:topics.purge", "method": "topicsPurge" },
     { "hook": "action:category.delete", "method": "categoryDelete" },
     { "hook": "filter:admin.header.build", "method": "adminBuild" }
