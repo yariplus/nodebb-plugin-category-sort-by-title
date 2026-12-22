@@ -280,6 +280,85 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     })
   })
 
+  describe('checks of an index written by 2.x', () => {
+    const { reconcile } = library._internals
+    const count = 1200
+    const { sortedSetRemove, sortedSetAdd, getSortedSetRange } = db
+    let cid
+    let wanted
+
+    beforeEach(async () => {
+      cid = await createCategory('Written by 2.x')
+      const tids = Array.from({ length: count }, (_, i) => (cid * 10000) + 6000000 + i)
+      const scores = tids.map(() => 0)
+      await db.setObjectBulk(tids.map(tid => [`topic:${tid}`, { tid, cid, title: `topic ${tid}`, deleted: 0 }]))
+      await db.sortedSetAdd(`cid:${cid}:tids`, tids, tids)
+      await db.sortedSetAdd(lexSet(cid), scores, tids.map(tid => `topic-${tid}:${tid}`))
+      wanted = tids.map(tid => lexMember(`topic ${tid}`, tid)).sort()
+    })
+
+    afterEach(() => Object.assign(db, { sortedSetRemove, sortedSetAdd, getSortedSetRange }))
+
+    it('never remove the same entries side by side', async () => {
+      const removed = []
+      db.sortedSetRemove = async (set, members) => {
+        if (set === lexSet(cid)) removed.push(...members)
+        return sortedSetRemove.call(db, set, members)
+      }
+      await Promise.all([true, false, true].map(checkTitles => reconcile(cid, { checkTitles })))
+
+      assert.strictEqual(removed.length, count)
+      assert.deepStrictEqual(await indexOf(cid), wanted)
+    })
+
+    it('never leave the index short of topics', async () => {
+      const sizes = []
+      const measured = write => async (...args) => {
+        await write.apply(db, args)
+        sizes.push(await db.sortedSetCard(lexSet(cid)))
+      }
+      db.sortedSetRemove = measured(sortedSetRemove)
+      db.sortedSetAdd = measured(sortedSetAdd)
+      await reconcile(cid, { checkTitles: true })
+
+      assert.ok(Math.min(...sizes) >= count, sizes.join())
+      assert.deepStrictEqual(await indexOf(cid), wanted)
+    })
+
+    it('write again what PostgreSQL stopped, but not for ever', async () => {
+      let failures = 0
+      const stopped = (write, times) => async (...args) => {
+        if (failures++ < times) throw Object.assign(new Error('deadlock detected'), { code: '40P01' })
+        return write.apply(db, args)
+      }
+      db.sortedSetRemove = stopped(sortedSetRemove, 1)
+      await reconcile(cid, { checkTitles: true })
+      assert.deepStrictEqual(await indexOf(cid), wanted)
+
+      await db.sortedSetAdd(lexSet(cid), 0, 'stray:1')
+      failures = 0
+      db.sortedSetRemove = stopped(sortedSetRemove, Infinity)
+      await assert.rejects(reconcile(cid), /deadlock detected/)
+      assert.strictEqual(failures, 3)
+    })
+
+    it('go on after one that failed', async () => {
+      let failed = false
+      db.getSortedSetRange = async (...args) => {
+        if (!failed && args[0] === lexSet(cid)) {
+          failed = true
+          throw new Error('no connection')
+        }
+        return getSortedSetRange.apply(db, args)
+      }
+      const [first, second] = await Promise.allSettled([reconcile(cid), reconcile(cid)])
+
+      assert.strictEqual(first.status, 'rejected')
+      assert.strictEqual(second.status, 'fulfilled')
+      assert.deepStrictEqual(await indexOf(cid), wanted)
+    })
+  })
+
   describe('sort key', () => {
     it('sorts a title before longer titles that start with it', () => {
       const members = ['Apple pie', 'Apple 2', 'Apple', 'Apples'].map((title, i) => lexMember(title, i + 1))
