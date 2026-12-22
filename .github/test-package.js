@@ -152,11 +152,17 @@ const browse = async () => {
       const isPage = response.request().isNavigationRequest()
       if (response.status() >= (isPage ? 500 : 400) && response.url().startsWith(url)) report(`${response.status()} for ${response.url()}`)
     })
+    page.on('console', m => console.log('CONSOLE', where, m.type(), m.text().slice(0, 600)))
+    page.on('websocket', w => { console.log('WS', w.url()); w.on('close', () => console.log('WS closed')) })
+    page.on('requestfailed', r => console.log('REQFAILED', r.url(), r.failure().errorText))
     const visit = async (address, mustOpen = true) => {
       where = address
       const response = await page.goto(address, {waitUntil: 'load'})
       await page.waitForFunction(() => window.ajaxify && window.ajaxify.data && window.socket && window.socket.connected, null, {timeout: 20000})
-        .catch(() => report('the page never finished loading'))
+        .catch(async () => report(`the page never finished loading: ${await page.evaluate(() => {
+          const {ajaxify, socket} = window
+          return !ajaxify ? "NodeBB's script didn't run" : !ajaxify.data ? 'it has no page data' : !socket ? 'it has no socket' : "the socket isn't connected"
+        })}`))
       await sleep(700)
       if (mustOpen && response.status() !== 200) report(`the page answered ${response.status()}`)
       const keys = (await page.locator('body').innerText()).match(/\[\[[\w/.-]+:[^\]]*\]\]/g)
