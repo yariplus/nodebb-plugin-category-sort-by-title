@@ -13,13 +13,13 @@ The plugin adds **A-Z** and **Z-A** to the sort menu on category pages. The othe
 
 Titles are compared without case, accents or punctuation, so "Éclair" sorts with the E's, "Łódź" with the L's and "[SOLVED] Foo" with the S's. Pinned topics stay at the top, as with every other sort. Deleted topics come last in both orders: most readers can't see their titles, so their place in the list doesn't depend on them.
 
-Views filtered by a tag or an author keep NodeBB's default order.
+Views filtered by a tag or an author can't be sorted by title. With A-Z or Z-A selected, they show the most recently replied topics first.
 
 Members who had A-Z or Z-A saved as their default by version 1.x still get it on every category page. Saving their account settings replaces it with the default sort chosen there.
 
 ## Index
 
-Each category keeps its topics in a title index, crossposted and fediverse topics included. It is updated when a topic is created, renamed, moved, pinned, unpinned, deleted, restored or purged, and it also picks up changes NodeBB makes without telling plugins, like crossposts and expiring pins. Every page is checked against the topics' current state before it is shown, and the whole index is checked now and then while a category is being read.
+Each category keeps its topics in a title index, crossposted and fediverse topics included. It is updated when a topic is created, renamed, moved, pinned, unpinned, deleted, restored or purged, and it also picks up changes NodeBB makes without telling plugins, like crossposts and expiring pins. Every page is checked against the topics' current state before it is shown, and the whole index is checked on the first read after a start and now and then after that. In categories of more than 2,000 topics that happens in the background, so changes made while the plugin was off can take one more page load to show.
 
 The index is built the first time the plugin starts, and again after an upgrade that changes it. If the order ever looks wrong, rebuild it with the **Re-index Topics** button under **Plugins > Category Sort by Title** in the ACP.
 

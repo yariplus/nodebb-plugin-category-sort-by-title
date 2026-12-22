@@ -5,15 +5,23 @@ $(window).on('action:ajaxify.end', function () {
 
   if (!ajaxify.data || ajaxify.data.template.name !== 'category') return
 
-  // Tag and author filters always use NodeBB's default order, so the title
-  // sorts wouldn't do anything there.
-  const params = utils.params()
-  if (params.tag || params.author) return
-
   const $menu = $('[component="thread/sort"] ul.dropdown-menu')
   if (!$menu.length || $menu.find('[data-sort="a_z"]').length) return
 
   const current = ajaxify.data.sortOption
+
+  // Lists with a tag or author filter can't be sorted by title, so the title
+  // sorts wouldn't do anything there. NodeBB 4.9 looks for one in the menu if
+  // the address still has it, and then marks none of the others as selected.
+  const params = utils.params()
+  if (params.tag || params.author) {
+    if (!$menu.find('.fa-check').length) {
+      $menu.find('[data-sort] i').filter(function () {
+        return $(this).closest('[data-sort]').attr('data-sort') === current
+      }).addClass('fa-check')
+    }
+    return
+  }
 
   require(['translator'], function (translator) {
     translator.translate('[[category-sort-by-title:a-z]]|[[category-sort-by-title:z-a]]', function (labels) {

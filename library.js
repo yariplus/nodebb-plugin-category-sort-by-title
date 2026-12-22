@@ -5,6 +5,7 @@ const nbbRequire = (globalThis.nodebb && globalThis.nodebb.require) || require.m
 
 const Categories   = nbbRequire('./src/categories')
 const User         = nbbRequire('./src/user')
+const privileges   = nbbRequire('./src/privileges')
 const SocketAdmin  = nbbRequire('./src/socket.io/admin')
 const db           = nbbRequire('./src/database')
 const routeHelpers = nbbRequire('./src/routes/helpers')
@@ -107,8 +108,9 @@ const isSortable = cid => cid !== undefined && cid !== null && String(cid) !== '
 const isTitleSort = sort => typeof sort === 'string' && Object.hasOwn(SORTS, sort)
 
 // The title sort a list was asked for, or null for one of NodeBB's own sorts.
-// NodeBB only accepts its own sort names from the query and replaces anything
-// else with the forum default, so the query comes first.
+// NodeBB replaces a sort in the query that it doesn't know with a default, so
+// the query comes first. If it holds anything else, ours doesn't apply, not even
+// a saved one: the topics loaded on scrolling down only get what the query says.
 //
 // Forums that ran version 1.x can have a title sort saved as a member's default:
 // the sort menu used to save the choice. Without a sort in the query NodeBB 4
@@ -116,8 +118,8 @@ const isTitleSort = sort => typeof sort === 'string' && Object.hasOwn(SORTS, sor
 // down, and the two together left topics out. Follow it in both.
 const titleSort = ({ query, settings, sort, isPage }) => {
   const asked = query && query.sort
-  if (isTitleSort(asked)) return asked
-  if (!asked && isPage && settings && isTitleSort(settings.categoryTopicSort)) return settings.categoryTopicSort
+  if (asked) return isTitleSort(asked) ? asked : null
+  if (isPage && settings && isTitleSort(settings.categoryTopicSort)) return settings.categoryTopicSort
   return isTitleSort(sort) ? sort : null
 }
 
@@ -125,7 +127,10 @@ const titleSort = ({ query, settings, sort, isPage }) => {
 const titleSortOf = data => (data ? titleSort({ ...data, isPage: !!data.category }) : null)
 
 // With a tag or author filter NodeBB intersects several sets by score, which
-// the title index cannot take part in, so those lists keep their usual order.
+// the title index cannot take part in. Those lists go by last reply instead.
+// Leaving it to NodeBB would mix two orders, and so lose topics: the page falls
+// back to the member's or forum's default sort, the topics loaded on scrolling
+// down always to the last reply.
 const isFiltered = query => !!(query && (query.tag || query.author))
 
 const logError = err => winston.error(`[sort-by-title] ${err.stack || err}`)
@@ -150,6 +155,9 @@ exports.init = async ({ router }) => {
   SocketAdmin.sortbytitle = {
     reindex: async () => reindex(),
   }
+  // Whoever can open the page can use its button. NodeBB keeps socket methods
+  // that aren't listed here to full admins.
+  privileges.admin.socketMap['admin.sortbytitle.reindex'] = 'admin:settings'
 
   if (!nconf.get('runJobs')) return
 
@@ -160,13 +168,11 @@ exports.init = async ({ router }) => {
 
 // Only one re-index at a time. `reindexing` covers this process and a lock in
 // the database covers any others. The process that holds the lock renews it
-// every LOCK_RENEWAL, so one that isn't renewed was left by a process that
+// every now and then, so one that isn't renewed was left by a process that
 // stopped halfway, and can be taken over.
 let reindexing = null
 const REINDEX_RUNNING = '[[category-sort-by-title:admin.reindex-running]]'
 const LOCK_KEY = 'sortbytitle:lock'
-const LOCK_RENEWAL = 30 * 1000
-const LOCK_TIMEOUT = 2 * 60 * 1000
 
 async function reindexIfOutdated () {
   if (await db.get('sortbytitle') === INDEX_VERSION) return
@@ -177,7 +183,7 @@ async function reindexIfOutdated () {
     if (err.message !== REINDEX_RUNNING) throw err
 
     winston.info('[sort-by-title] Another re-index holds the lock. Checking again in a few minutes.')
-    setTimeout(() => reindexIfOutdated().catch(logError), LOCK_TIMEOUT + LOCK_RENEWAL).unref()
+    setTimeout(() => reindexIfOutdated().catch(logError), limits.lockTimeout + limits.lockRenewal).unref()
   }
 }
 
@@ -187,11 +193,15 @@ const isSortSet = (set, cid) => typeof set === 'string' && SORT_SETS.some(suffix
 
 exports.buildTopicsSortedSet = async (hookData) => {
   const { set, data } = hookData
+  if (!titleSortOf(data) || !isSortable(data.cid)) return hookData
 
-  // A list another plugin has narrowed to a set of its own keeps its order too:
-  // swapping that for the whole category would show topics it meant to leave out.
-  if (titleSortOf(data) && !isFiltered(data.query) && isSortable(data.cid) && isSortSet(set, data.cid)) {
-    hookData.set = lexSet(data.cid)
+  if (Array.isArray(set)) {
+    hookData.set = set.map(name => (isSortSet(name, data.cid) ? `cid:${data.cid}:tids` : name))
+  } else if (isSortSet(set, data.cid)) {
+    // A list another plugin has narrowed to a set of its own keeps its order:
+    // swapping that for the whole category would show topics it meant to leave
+    // out.
+    hookData.set = isFiltered(data.query) ? `cid:${data.cid}:tids` : lexSet(data.cid)
   }
 
   return hookData
@@ -271,6 +281,18 @@ async function getTitleSortedTids (cid, sort, start, stop) {
     if (!range) return []
     members = await readTitleRange(cid, sort, range)
     checks = await checkMembers(cid, members)
+
+    // Most of the index can be wrong, after an upgrade for example. The whole
+    // index is being checked then, so wait for that instead of showing a page
+    // with hardly any topics. This never starts a check: it would let anyone
+    // who can make entries stale cause one on every read.
+    if (checks.some(check => check !== true) && syncing.has(syncKey(cid, true))) {
+      await reconcileOnce(cid, true)
+      range = toRange(start, stop, await db.sortedSetCard(lexSet(cid)))
+      if (!range) return []
+      members = await readTitleRange(cid, sort, range)
+      checks = await checkMembers(cid, members)
+    }
   }
 
   return members.filter((member, index) => checks[index] === true).map(tidOfMember)
@@ -352,14 +374,18 @@ async function repairMembers (cid, members, checks) {
 // in small categories before the page is shown, in others in the background.
 //
 // Returns the size of the index.
-const SMALL_CATEGORY = 2000
-const CHECK_EVERY = 60 * 1000
-const CHECK_TITLES_EVERY = 24 * 60 * 60 * 1000 // in categories that aren't small
+const limits = {
+  smallCategory: 2000, // topics
+  checkEvery: 60 * 1000,
+  checkTitlesEvery: 24 * 60 * 60 * 1000, // in categories that aren't small
+  lockRenewal: 30 * 1000,
+  lockTimeout: 2 * 60 * 1000,
+}
 
 async function ensureInSync (cid) {
   const [indexed, listed] = await db.sortedSetsCard([lexSet(cid), `cid:${cid}:tids`])
-  const isSmall = listed <= SMALL_CATEGORY
-  const titlesDue = Date.now() - (lastTitleCheck.get(String(cid)) || 0) > (isSmall ? CHECK_EVERY : CHECK_TITLES_EVERY)
+  const isSmall = listed <= limits.smallCategory
+  const titlesDue = Date.now() - (lastTitleCheck.get(String(cid)) || 0) > (isSmall ? limits.checkEvery : limits.checkTitlesEvery)
   const isOff = indexed !== listed && !resyncedWithin(cid, RESYNC_SPACING)
 
   if (isSmall && titlesDue) {
@@ -368,7 +394,7 @@ async function ensureInSync (cid) {
     await reconcileOnce(cid)
   }
 
-  if (!isSmall && (titlesDue || !resyncedWithin(cid, CHECK_SPACING, CHECK_EVERY))) {
+  if (!isSmall && (titlesDue || !resyncedWithin(cid, CHECK_SPACING, limits.checkEvery))) {
     reconcileOnce(cid, titlesDue).catch(logError)
   }
 
@@ -380,7 +406,7 @@ async function ensureInSync (cid) {
 // took longer than SLOW_RESYNC ms waits RESYNC_SPACING times as long before
 // the next one (about 8 seconds for 100,000 topics on Redis). Pages are still
 // checked member by member in between. While the counts match, the wait is
-// CHECK_SPACING times as long, and at least CHECK_EVERY.
+// CHECK_SPACING times as long, and at least `limits.checkEvery`.
 const SLOW_RESYNC = 50
 const RESYNC_SPACING = 50
 const CHECK_SPACING = 1000
@@ -398,10 +424,11 @@ function resyncedWithin (cid, spacing, atLeast = 0) {
 // Run at most one reconcile of each kind per category, even if lots of requests
 // want one.
 const syncing = new Map()
+const syncKey = (cid, checkTitles) => `${checkTitles ? 'titles' : 'tids'}:${cid}`
 
 async function reconcileOnce (cid, checkTitles = false) {
   const key = String(cid)
-  const running = `${checkTitles ? 'titles' : 'tids'}:${key}`
+  const running = syncKey(cid, checkTitles)
 
   if (!syncing.has(running)) {
     const started = Date.now()
@@ -429,12 +456,12 @@ async function reconcile (cid, { checkTitles = false } = {}) {
 
   const listed = new Set(tids.map(String))
   const membersOf = new Map()
-  const remove = []
+  const unlisted = []
 
   members.forEach((member) => {
     const tid = tidOfMember(member)
     if (isOldMember(member) || !listed.has(tid)) {
-      remove.push(member)
+      unlisted.push(member)
     } else {
       if (!membersOf.has(tid)) membersOf.set(tid, [])
       membersOf.get(tid).push(member)
@@ -445,29 +472,38 @@ async function reconcile (cid, { checkTitles = false } = {}) {
     [...listed] :
     [...listed].filter(tid => !membersOf.has(tid) || membersOf.get(tid).length > 1)
 
-  const add = []
+  let added = 0
+  let removed = 0
+  const write = async (remove, add) => {
+    for (let i = 0; i < remove.length; i += 500) {
+      await db.sortedSetRemove(set, remove.slice(i, i + 500))
+    }
+    if (add.length) await db.sortedSetAdd(set, add.map(() => 0), add)
+    added += add.length
+    removed += remove.length
+  }
+
+  await write(unlisted, [])
+
+  // Write right after reading each batch. In a big category a check takes
+  // seconds, and a topic can be deleted or restored again in that time.
   for (let i = 0; i < toCheck.length; i += 500) {
     const chunk = toCheck.slice(i, i + 500)
     const topics = await getTopics(chunk)
+    const wrong = []
+    const add = []
 
     chunk.forEach((tid, index) => {
       const wanted = memberOf(topics[index], tid)
       const current = membersOf.get(tid) || []
 
-      current.filter(member => member !== wanted).forEach(member => remove.push(member))
+      wrong.push(...current.filter(member => member !== wanted))
       if (!current.includes(wanted)) add.push(wanted)
     })
+    await write(wrong, add)
   }
 
-  for (let i = 0; i < remove.length; i += 500) {
-    await db.sortedSetRemove(set, remove.slice(i, i + 500))
-  }
-  for (let i = 0; i < add.length; i += 500) {
-    const chunk = add.slice(i, i + 500)
-    await db.sortedSetAdd(set, chunk.map(() => 0), chunk)
-  }
-
-  return { added: add.length, removed: remove.length }
+  return { added, removed }
 }
 
 // The categories a topic is listed in: its own and those it is crossposted to.
@@ -519,8 +555,9 @@ exports.categoryBuild = async (hookData) => {
   if (sort && !isFiltered(query)) {
     templateData.sortOption = sort
     templateData.sortOptionLabel = SORTS[sort]
-  } else if (saved) {
-    // What NodeBB falls back to for a sort it doesn't know.
+  } else if (sort || saved) {
+    // Filtered lists, see isFiltered, and what NodeBB falls back to for a sort
+    // it doesn't know.
     templateData.sortOption = 'recently_replied'
     templateData.sortOptionLabel = '[[topic:recently-replied]]'
   }
@@ -533,7 +570,7 @@ async function reindex () {
 
   reindexing = (async () => {
     await acquireLock()
-    const renewal = setInterval(() => renewLock().catch(logError), LOCK_RENEWAL)
+    const renewal = setInterval(() => renewLock().catch(logError), limits.lockRenewal)
     try {
       await runReindex()
     } finally {
@@ -560,7 +597,7 @@ async function acquireLock (retry = true) {
     // Another process just took the lock, or stopped before recording the
     // time. Start the clock now so it expires either way.
     await renewLock()
-  } else if (retry && Date.now() - renewedAt > LOCK_TIMEOUT) {
+  } else if (retry && Date.now() - renewedAt > limits.lockTimeout) {
     winston.warn('[sort-by-title] Taking over a re-index lock left by a process that stopped.')
     await db.delete(LOCK_KEY)
     return acquireLock(false)
@@ -622,7 +659,7 @@ exports.topicSave = async ({ topic }) => updateTopic(topic && topic.tid)
 
 // Fired after an edit is saved, with the title from before the edit.
 exports.topicEdit = async ({ topic }) => {
-  if (!topic || !topic.title || topic.title === topic.oldTitle) return
+  if (!topic || !topic.title) return
 
   await updateTopic(topic.tid, { oldTitle: topic.oldTitle })
 }
@@ -633,10 +670,13 @@ exports.topicMove = async ({ tid, fromCid }) => updateTopic(tid, { fromCid })
 exports.topicPin = async ({ topic }) => updateTopic(topic && topic.tid)
 
 // A deleted topic moves to the end of the list, and back when it is restored.
-// NodeBB also deletes topics without this hook (merges, for one); those are
-// caught when a page is read.
 exports.topicDelete = async ({ topic }) => updateTopic(topic && topic.tid)
 exports.topicRestore = exports.topicDelete
+
+// A merge deletes the other topics without the hook above.
+exports.topicMerge = async ({ otherTids }) => {
+  for (const tid of otherTids || []) await updateTopic(tid)
+}
 
 // Bring the index up to date with a topic, in every category that lists it.
 async function updateTopic (tid, { oldTitle, fromCid } = {}) {
@@ -675,4 +715,4 @@ exports.adminBuild = async (header) => {
 }
 
 // For tests.
-exports._internals = { sortKey, lexMember, deletedMember, tidOfMember, reconcile, reindex, lexSet, lastResync, lastTitleCheck }
+exports._internals = { sortKey, lexMember, deletedMember, tidOfMember, reconcile, reindex, reindexIfOutdated, lexSet, lastResync, lastTitleCheck, limits }
