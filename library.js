@@ -104,8 +104,12 @@ const tidOfMember = (member) => {
 // The world page (cid -1) lists the user's own inbox, not a category.
 const isSortable = cid => cid !== undefined && cid !== null && String(cid) !== '-1'
 
-// A query string can also give an array, which `hasOwn` would accept.
+// A query string can also give an object, which `hasOwn` would accept.
 const isTitleSort = sort => typeof sort === 'string' && Object.hasOwn(SORTS, sort)
+
+// An address can hold more than one sort. The topics loaded on scrolling down
+// only get the last of them, so the page goes by that one too.
+const sortInQuery = query => (query ? [query.sort].flat().pop() : undefined)
 
 // The title sort a list was asked for, or null for one of NodeBB's own sorts.
 // NodeBB replaces a sort in the query that it doesn't know with a default, so
@@ -117,7 +121,7 @@ const isTitleSort = sort => typeof sort === 'string' && Object.hasOwn(SORTS, sor
 // drops it from the category page, but not from the topics loaded on scrolling
 // down, and the two together left topics out. Follow it in both.
 const titleSort = ({ query, settings, sort, isPage }) => {
-  const asked = query && query.sort
+  const asked = sortInQuery(query)
   if (asked) return isTitleSort(asked) ? asked : null
   if (isPage && settings && isTitleSort(settings.categoryTopicSort)) return settings.categoryTopicSort
   return isTitleSort(sort) ? sort : null
@@ -591,7 +595,7 @@ exports.categoryBuild = async (hookData) => {
 
   const { query } = req
   // Only needed when the query doesn't say. NodeBB caches these.
-  const settings = query && query.sort ? null : await User.getSettings(req.uid)
+  const settings = sortInQuery(query) ? null : await User.getSettings(req.uid)
   // NodeBB takes some saved title sorts as they are, with a label it has no
   // translation for. Older versions only set the label.
   const saved = Object.keys(SORTS).find(name => templateData.sortOption === name ||

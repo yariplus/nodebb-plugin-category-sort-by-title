@@ -614,8 +614,32 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       assert.ok(!lastResync.has(String(cid)), 'resynced again')
     })
 
-    it('ignores a sort given as an array', async () => {
-      const { templateData } = await library.categoryBuild({ req: { query: { sort: ['a_z'] } }, templateData: { sortOption: 'recently_replied' } })
+    it('goes by the last sort when the address has several, like the topics loaded on scrolling down', async () => {
+      const cid = await createCategory('Two sorts')
+      for (const title of ['d', 'b', 'e', 'a', 'c']) await post(cid, title)
+      const api = globalThis.nodebb.require('./src/api')
+      const settings = await user.getSettings(userUid)
+      const alphabet = ['a', 'b', 'c', 'd', 'e']
+
+      for (const [sorts, expected] of [
+        [['a_z', 'z_a'], [...alphabet].reverse()],
+        [['most_posts', 'a_z'], alphabet],
+        [['a_z', 'recently_replied'], ['c', 'a', 'e', 'b', 'd']],
+      ]) {
+        const last = sorts[1]
+        const first = await categories.getCategoryById({
+          uid: userUid, cid, start: 0, stop: 1, sort: 'recently_replied', settings, query: { sort: sorts },
+        })
+        const next = await api.categories.getTopics({ uid: userUid }, { cid, after: 2, direction: 1, query: { sort: last }, categoryTopicSort: last })
+        assert.deepStrictEqual([...first.topics, ...next.topics].map(topic => topic.title), expected, sorts.join())
+
+        const { templateData } = await library.categoryBuild({ req: { uid: userUid, query: { sort: sorts } }, templateData: { sortOption: 'recently_replied' } })
+        assert.strictEqual(templateData.sortOption, last)
+      }
+    })
+
+    it('ignores a sort that is not text', async () => {
+      const { templateData } = await library.categoryBuild({ req: { query: { sort: { a: 'a_z' } } }, templateData: { sortOption: 'recently_replied' } })
       assert.strictEqual(templateData.sortOption, 'recently_replied')
     })
   })
