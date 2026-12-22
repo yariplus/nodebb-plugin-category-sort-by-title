@@ -29,7 +29,7 @@ const privileges = globalThis.nodebb.require('./src/privileges')
 const pluginJson = require('../plugin.json')
 const library = require('../library')
 
-const { sortKey, lexMember, deletedMember, tidOfMember, reindex, lexSet, lastResync } = library._internals
+const { sortKey, lexMember, deletedMember, tidOfMember, reindex, lexSet, lastResync, lastTitleCheck } = library._internals
 
 describe('nodebb-plugin-category-sort-by-title', () => {
   let adminUid
@@ -86,8 +86,18 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     it('ignores accents, case and punctuation', () => {
       assert.strictEqual(sortKey('Éclair'), 'eclair')
       assert.strictEqual(sortKey('[SOLVED]  Foo -- bar!'), 'solved foo bar')
-      assert.strictEqual(sortKey('Tom &amp; Jerry'), 'tom jerry')
+      assert.strictEqual(sortKey('Tom & Jerry'), 'tom jerry')
       assert.strictEqual(sortKey('🎉🎉'), '')
+      assert.strictEqual(sortKey('Łódź Straße'), 'lodz strasse')
+    })
+
+    it('keeps the vowels of scripts that write them as marks', () => {
+      for (const words of [['कल', 'काल', 'कील'], ['กา', 'กี', 'กู'], ['কল', 'কাল', 'কিল'], ['கல்', 'கால்']]) {
+        assert.strictEqual(new Set(words.map(sortKey)).size, words.length, words.join())
+      }
+      // Optional vowel points are still ignored.
+      assert.strictEqual(sortKey('שָׁלוֹם'), sortKey('שלום'))
+      assert.strictEqual(sortKey('سَلَام'), sortKey('سلام'))
     })
 
     it('reads the tid of members written by 2.x', () => {
@@ -175,6 +185,30 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     })
   })
 
+  describe('titles with codes in them', () => {
+    // NodeBB before 4.14 escapes titles in some places and not in others.
+    it('sorts them by what is typed, from the first page read on', async () => {
+      const cid = await createCategory('Codes')
+      for (const title of ['&amp; in HTML', '[[Guide:start]] here', 'Bananas', 'Help', 'Tom & Jerry']) await post(cid, title)
+      await new Promise(resolve => setTimeout(resolve, 100))
+
+      const byKey = ['&amp; in HTML', 'Bananas', '[[Guide:start]] here', 'Help', 'Tom & Jerry']
+      const tids = await list(cid, 'a_z', { perPage: 2 })
+      const titles = await db.getObjectsFields(tids.map(tid => `topic:${tid}`), ['title'])
+      assert.deepStrictEqual(titles.map(topic => topic.title), byKey)
+    })
+
+    it('leaves no old place behind when they are renamed', async () => {
+      const cid = await createCategory('Codes renamed')
+      const tid = String(await post(cid, 'Tom & "[[a:b]]"'))
+      const mainPid = await topics.getTopicField(tid, 'mainPid')
+      await posts.edit({ pid: mainPid, uid: adminUid, title: 'Jerry & <b>', content: 'Some content here' })
+      await new Promise(resolve => setTimeout(resolve, 100))
+
+      assert.deepStrictEqual(await db.getSortedSetRange(lexSet(cid), 0, -1), [lexMember('Jerry & <b>', tid)])
+    })
+  })
+
   describe('crossposts', () => {
     it('lists a crossposted topic in both categories, and drops it when the crosspost is removed', async () => {
       const from = await createCategory('Crosspost from')
@@ -209,6 +243,57 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       assert.ok(!(await db.getSortedSetRange(lexSet(open), 0, -1)).some(member => tidOfMember(member) === secret))
     })
 
+    it('notices one crosspost removed and another added, though the counts match', async () => {
+      const from = await createCategory('Swap from')
+      const to = await createCategory('Swap to')
+      for (const title of ['b1', 'b2', 'b3', 'b4']) await post(to, title)
+      const last = await post(from, 'zz removed')
+      const first = String(await post(from, 'aa added'))
+      await topics.crossposts.add(last, to, 0)
+      await list(to, 'a_z')
+
+      await topics.crossposts.remove(last, to, adminUid)
+      await topics.crossposts.add(first, to, 0)
+      lastTitleCheck.delete(String(to)) // as if the last check was a while ago
+
+      const tids = await categories.getTopicIds({ cid: to, uid: userUid, start: 0, stop: 1, sort: 'a_z', query: { sort: 'a_z' } })
+      assert.deepStrictEqual(await titlesOf(tids), ['aa added', 'b1'])
+    })
+
+    it('puts topics renamed while the plugin was off in place on the first read', async () => {
+      const cid = await createCategory('Renamed while off')
+      const tids = []
+      for (const title of ['b', 'c', 'd', 'z']) tids.push(await post(cid, title))
+      await list(cid, 'a_z')
+
+      await topics.setTopicFields(tids[3], { title: 'aardvark' })
+      lastTitleCheck.delete(String(cid)) // empty after a restart
+
+      const page = await categories.getTopicIds({ cid, uid: userUid, start: 0, stop: 1, sort: 'a_z', query: { sort: 'a_z' } })
+      assert.deepStrictEqual(await titlesOf(page), ['aardvark', 'b'])
+    })
+
+    it('shows a full Z-A page when stale and deleted topics are both on it', async () => {
+      const from = await createCategory('Stale and deleted from')
+      const cid = await createCategory('Stale and deleted')
+      const tids = {}
+      for (const title of ['a', 'b', 'c', 'x1', 'x2']) tids[title] = String(await post(cid, title))
+      const gone = await post(from, 'q gone')
+      await topics.crossposts.add(gone, cid, 0)
+      await topics.delete(tids.x1, adminUid)
+      await topics.delete(tids.x2, adminUid)
+      await list(cid, 'z_a')
+
+      // As if a slow resync just finished, so this one isn't done up front.
+      lastResync.set(String(cid), { at: Date.now(), took: 1000 })
+      await topics.crossposts.remove(gone, cid, adminUid)
+
+      const deleted = [tids.x1, tids.x2].sort((x, y) => (deletedMember(x) < deletedMember(y) ? -1 : 1))
+      const page = await categories.getTopicIds({ cid, uid: userUid, start: 0, stop: 3, sort: 'z_a', query: { sort: 'z_a' } })
+      assert.deepStrictEqual(page.map(String), [tids.c, tids.b, tids.a, deleted[0]])
+      lastResync.delete(String(cid))
+    })
+
     it('lists full pages from an index written by 2.x that is not re-indexed yet', async () => {
       const cid = await createCategory('Old index')
       const titles = ['Zebra', '1200 things', 'Apple', 'Banana', 'Fig', 'Éclair']
@@ -221,6 +306,8 @@ describe('nodebb-plugin-category-sort-by-title', () => {
         await db.delete(lexSet(cid))
         await db.sortedSetAdd(lexSet(cid), tids.map(() => 0), tids.map((tid, i) => `${slugs[i].slug.split('/')[1]}:${tid}`))
 
+        // Whether the category was just checked or not.
+        if (sort === 'a_z') lastTitleCheck.delete(String(cid))
         assert.deepStrictEqual(await titlesOf(await list(cid, sort, { perPage: 2 })), wanted)
       }
     })
@@ -384,12 +471,36 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     })
   })
 
+  describe('other plugins answering first', () => {
+    it('keeps the topics another plugin has already picked, except for the title sorts', async () => {
+      const cid = await createCategory('Picked')
+      const b = String(await post(cid, 'b'))
+      const a = String(await post(cid, 'a'))
+
+      const pick = async (hookData) => {
+        if (String(hookData.data.cid) === String(cid)) hookData.tids = [b]
+        return hookData
+      }
+      plugins.hooks.register('test-pick', { hook: 'filter:categories.getTopicIds', method: pick, priority: 5 })
+      // NodeBB only sorts them by priority when it starts.
+      plugins.loadedHooks['filter:categories.getTopicIds'].sort((x, y) => x.priority - y.priority)
+      try {
+        const get = query => categories.getTopicIds({ cid, uid: userUid, start: 0, stop: 9, sort: 'recently_replied', query })
+        assert.deepStrictEqual((await get({})).map(String), [b])
+        assert.deepStrictEqual((await get({ sort: 'a_z' })).map(String), [a, b])
+      } finally {
+        plugins.hooks.unregister('test-pick', 'filter:categories.getTopicIds', pick)
+      }
+    })
+  })
+
   describe('resync spacing', () => {
     it('spaces out slow resyncs, but still drops topics the category stopped listing', async () => {
       const from = await createCategory('Spacing from')
       const to = await createCategory('Spacing to')
       const here = String(await post(to, 'Already here'))
       const tid = String(await post(from, 'Crossposted'))
+      await list(to, 'a_z')
 
       // As if the last resync of `to` took a second, a moment ago.
       lastResync.set(String(to), { at: Date.now(), took: 1000 })
@@ -433,7 +544,7 @@ describe('nodebb-plugin-category-sort-by-title', () => {
 
       assert.deepStrictEqual(await db.getSortedSetRange(lexSet(cid), 0, -1), [lexMember('Only topic', tid)])
       assert.strictEqual(await db.exists(lexSet(424242)), false)
-      assert.strictEqual(await db.get('sortbytitle'), '3.0.1')
+      assert.strictEqual(await db.get('sortbytitle'), '3.0.2')
     })
 
     it('refuses to run twice at once', async () => {
@@ -442,11 +553,11 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       await first
     })
 
-    it('waits for a lock held by another process, and takes over one that is over an hour old', async () => {
-      await db.setObject('sortbytitle:lock', { holders: 1, startedAt: Date.now() })
+    it('waits for a lock held by another process, and takes over one that is no longer renewed', async () => {
+      await db.setObject('sortbytitle:lock', { holders: 1, renewedAt: Date.now() })
       await assert.rejects(reindex(), /reindex-running/)
 
-      await db.setObject('sortbytitle:lock', { holders: 2, startedAt: Date.now() - 2 * 60 * 60 * 1000 })
+      await db.setObject('sortbytitle:lock', { holders: 2, renewedAt: Date.now() - 3 * 60 * 1000 })
       await reindex()
       assert.strictEqual(await db.exists('sortbytitle:lock'), false)
     })
@@ -467,7 +578,64 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     })
   })
 
+  describe('a title sort saved by version 1.x', () => {
+    let cid
+    let uid
+    const titles = ['d', 'b', 'e', 'a', 'c']
+
+    before(async () => {
+      cid = await createCategory('Saved sort')
+      for (const title of titles) await post(cid, title)
+      uid = await user.create({ username: 'savedsort' })
+      await user.setSetting(uid, 'categoryTopicSort', 'a_z')
+    })
+
+    it('is followed by the category page and the topics loaded after it alike', async () => {
+      const settings = await user.getSettings(uid)
+      const first = await categories.getCategoryById({
+        uid, cid, start: 0, stop: 1, sort: 'recently_replied', settings, query: {},
+      })
+      const api = globalThis.nodebb.require('./src/api')
+      const next = await api.categories.getTopics({ uid }, { cid, after: 2, direction: 1, query: {}, categoryTopicSort: 'a_z' })
+
+      assert.deepStrictEqual([...first.topics, ...next.topics].map(topic => topic.title), ['a', 'b', 'c', 'd', 'e'])
+    })
+
+    it('gives way to a sort in the address', async () => {
+      const settings = await user.getSettings(uid)
+      const { topics } = await categories.getCategoryById({
+        uid, cid, start: 0, stop: 9, sort: 'recently_created', settings, query: { sort: 'recently_created' },
+      })
+      assert.deepStrictEqual(topics.map(topic => topic.title), [...titles].reverse())
+    })
+
+    it('is shown as selected, and never under a label NodeBB cannot translate', async () => {
+      const build = async (query, templateData) => (await library.categoryBuild({ req: { uid, query }, templateData })).templateData
+
+      // What NodeBB 4.17 and 4.9 come up with for such a member.
+      const now = () => ({ sortOption: 'recently_replied', sortOptionLabel: '[[topic:recently-replied]]' })
+      const before = () => ({ sortOptionLabel: '[[topic:a-z]]' })
+
+      for (const templateData of [now, before]) {
+        assert.deepStrictEqual(await build({}, templateData()), { sortOption: 'a_z', sortOptionLabel: '[[category-sort-by-title:a-z]]' })
+        assert.deepStrictEqual(await build({ tag: 'foo' }, templateData()), now())
+      }
+      assert.deepStrictEqual(await build({ sort: 'most_posts' }, { sortOption: 'most_posts' }), { sortOption: 'most_posts' })
+    })
+  })
+
   describe('views it leaves alone', () => {
+    it('keeps the default order with an author filter for an unknown author', async () => {
+      const cid = await createCategory('Unknown author')
+      const b = String(await post(cid, 'b'))
+      const a = String(await post(cid, 'a'))
+      const c = String(await post(cid, 'c'))
+      const tids = await categories.getTopicIds({
+        cid, uid: userUid, start: 0, stop: 9, sort: 'recently_replied', query: { sort: 'a_z', author: 'nobody' }, targetUid: null,
+      })
+      assert.deepStrictEqual(tids.map(String), [c, a, b])
+    })
+
     it('keeps the default order with a tag filter', async () => {
       const cid = await createCategory('Tagged')
       const a = String(await post(cid, 'b tagged', { tags: ['sorttag'] }))
