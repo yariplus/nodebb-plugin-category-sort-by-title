@@ -13,8 +13,9 @@ $(window).on('action:ajaxify.end', function () {
   // Lists with a tag or author filter can't be sorted by title, so the title
   // sorts wouldn't do anything there. NodeBB 4.9 looks for one in the menu if
   // the address still has it, and then marks none of the others as selected.
-  const params = utils.params()
-  if (params.tag || params.author) {
+  // Taken as text: NodeBB would turn a tag named "false" into the value.
+  const params = utils.params({ full: true })
+  if (params.get('tag') || params.get('tag[]') || params.get('author')) {
     if (!$menu.find('.fa-check').length) {
       $menu.find('[data-sort] i').filter(function () {
         return $(this).closest('[data-sort]').attr('data-sort') === current
