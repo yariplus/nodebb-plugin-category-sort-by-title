@@ -158,8 +158,9 @@ const browse = async () => {
     const visit = async (address, mustOpen = true) => {
       where = address
       const response = await page.goto(address, {waitUntil: 'load'})
-      await page.waitForFunction(() => window.ajaxify && window.ajaxify.data && window.socket && window.socket.connected, null, {timeout: 20000})
+      await page.waitForFunction(() => window.ajaxify && window.ajaxify.data && window.socket && window.socket.connected, null, {timeout: 3000})
         .catch(async () => report(`the page never finished loading: ${await page.evaluate(() => {
+          console.log('STATE', JSON.stringify([window.app.user && window.app.user.uid, window.config.uid, navigator.userAgent, document.readyState]))
           const {ajaxify, socket} = window
           return !ajaxify ? "NodeBB's script didn't run" : !ajaxify.data ? 'it has no page data' : !socket ? 'it has no socket' : "the socket isn't connected"
         })}`))
@@ -255,6 +256,7 @@ const test = () => {
 }
 
 const main = async () => {
+  console.log('SOCKETS', fs.readFileSync(path.join(nodebb, 'public/src/sockets.js'), 'utf8').slice(0, 2600))
   await install()
   const log = await start()
   await browse()
