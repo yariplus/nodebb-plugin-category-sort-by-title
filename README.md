@@ -13,7 +13,7 @@ The plugin adds **A-Z** and **Z-A** to the sort menu on category pages. The othe
 
 Titles are compared without case, accents or punctuation, so "Éclair" sorts with the E's, "Łódź" with the L's and "[SOLVED] Foo" with the S's. Pinned topics stay at the top, as with every other sort. Deleted topics come last in both orders: most readers can't see their titles, so their place in the list doesn't depend on them.
 
-With [nodebb-plugin-rainbows](https://github.com/yariplus/nodebb-plugin-rainbows) active, titles are sorted without their color markers. Other plugins can change the titles to sort by with the `filter:category-sort-by-title.titles` hook, which gets `{ titles }`.
+With [nodebb-plugin-rainbows](https://github.com/yariplus/nodebb-plugin-rainbows) 2.2.0 or newer active, titles sort without their colors.
 
 Views filtered by a tag or an author can't be sorted by title. With A-Z or Z-A selected, they show the most recently replied topics first.
 

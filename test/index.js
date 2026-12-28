@@ -1001,32 +1001,41 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     })
   })
 
-  describe('titles changed by another plugin', () => {
-    const hook = 'filter:category-sort-by-title.titles'
-    const method = async data => ({ titles: data.titles.map(title => String(title).replace(/^\(.*?\)/, '')) })
+  describe('titles with colors from nodebb-plugin-rainbows', () => {
+    const { isActive } = plugins
+    // Stands in for the plugin, which isn't installed here.
+    const load = () => ({ stripText: title => title.replace(/^-=(?:\(.*?\))?|=-$/g, '') })
 
-    after(() => plugins.hooks.unregister('test-titles', hook, method))
+    after(async () => {
+      plugins.isActive = isActive
+      await library._internals.loadRainbows()
+    })
 
-    it('are sorted as that plugin says, also after a rename or purge', async () => {
-      const { cid } = await categories.create({ name: 'Other titles' })
+    it('sort by their text while that plugin is active', async () => {
+      const { cid } = await categories.create({ name: 'Colors' })
       const post = async title => (await topics.post({ uid: adminUid, cid, title, content: 'some content here' })).topicData.tid
-      const tids = {}
-      for (const title of ['Banana', '(yellow)Apple', 'Cherry']) tids[title] = await post(title)
-      await library._internals.reindex()
+      const banana = await post('Banana')
+      const apple = await post('-=(yellow,red)Apple=-')
+      const cherry = await post('Cherry')
+      await reindex()
       assert.strictEqual(await db.get('sortbytitle'), '3.0.2')
-      assert.deepStrictEqual(await titlesOf(await list(cid, 'a_z')), ['Banana', 'Cherry', '(yellow)Apple'])
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Banana', banana), lexMember('Cherry', cherry), lexMember('yellow red Apple', apple)])
 
-      // As when the forum starts with that plugin on for the first time.
-      plugins.hooks.register('test-titles', { hook, method })
+      // As on the first start with the plugin.
+      plugins.isActive = async id => id === 'nodebb-plugin-rainbows'
+      await library._internals.loadRainbows(load)
       await library._internals.reindexIfOutdated()
-      assert.strictEqual(await db.get('sortbytitle'), '3.0.2+titles')
-      assert.deepStrictEqual(await indexOf(cid), [lexMember('Apple', tids['(yellow)Apple']), lexMember('Banana', tids.Banana), lexMember('Cherry', tids.Cherry)])
+      assert.strictEqual(await db.get('sortbytitle'), '3.0.2+rainbows')
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Apple', apple), lexMember('Banana', banana), lexMember('Cherry', cherry)])
 
-      await posts.edit({ uid: adminUid, pid: await topics.getTopicField(tids['(yellow)Apple'], 'mainPid'), title: '(red)Date', content: 'some content here' })
-      assert.deepStrictEqual(await indexOf(cid), [lexMember('Banana', tids.Banana), lexMember('Cherry', tids.Cherry), lexMember('Date', tids['(yellow)Apple'])])
+      await topics.purgePostsAndTopic(apple, adminUid)
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Banana', banana), lexMember('Cherry', cherry)])
+    })
 
-      await topics.purgePostsAndTopic(tids['(yellow)Apple'], adminUid)
-      assert.deepStrictEqual(await indexOf(cid), [lexMember('Banana', tids.Banana), lexMember('Cherry', tids.Cherry)])
+    it('sort as typed with a version that can\'t take the colors out', async () => {
+      plugins.isActive = async () => true
+      await library._internals.loadRainbows(() => { throw Object.assign(new Error('Cannot find module'), { code: 'MODULE_NOT_FOUND' }) })
+      assert.strictEqual(sortKey('-=(red)Apple=-'), 'red apple')
     })
   })
 
