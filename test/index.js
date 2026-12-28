@@ -86,6 +86,10 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     return (await db.getSortedSetRange(lexSet(cid), 0, -1)).sort()
   }
 
+  // Whether these arguments of db.getObjectsFields are the plugin's, and not
+  // those of NodeBB loading the titles.
+  const isIndexRead = ([, fields]) => fields.join() === 'tid,cid,title,deleted'
+
   const firstPage = async (cid, sort = 'a_z', stop = 1) => titlesOf(await categories.getTopicIds({
     cid, uid: userUid, start: 0, stop, sort, query: { sort },
   }))
@@ -267,7 +271,7 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       const read = db.getObjectsFields
       let checks = 0
       db.getObjectsFields = async (...args) => {
-        if (args[0].length >= titles.length) {
+        if (isIndexRead(args) && args[0].length >= titles.length) {
           checks++
           await sleep(500)
         }
@@ -328,7 +332,7 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       let reads = 0
       db.getObjectsFields = async (...args) => {
         const found = await read.apply(db, args)
-        if (++reads === 2) await topics.tools.restore(tid, adminUid).then(() => sleep(100))
+        if (isIndexRead(args) && ++reads === 2) await topics.tools.restore(tid, adminUid).then(() => sleep(100))
         return found
       }
       try {
@@ -940,7 +944,7 @@ describe('nodebb-plugin-category-sort-by-title', () => {
 
       assert.deepStrictEqual(await db.getSortedSetRange(lexSet(cid), 0, -1), [lexMember('Only topic', tid)])
       assert.strictEqual(await db.exists(lexSet(424242)), false)
-      assert.strictEqual(await db.get('sortbytitle'), '3.0.2')
+      assert.strictEqual(await db.get('sortbytitle'), '3.1.0')
     })
 
     it('refuses to run twice at once', async () => {
@@ -995,9 +999,64 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       await library._internals.reindexIfOutdated()
       assert.strictEqual(await db.get('sortbytitle'), '2.0.0')
 
-      await sleep(500)
-      assert.strictEqual(await db.get('sortbytitle'), '3.0.2')
+      // How long the re-index takes depends on the machine.
+      for (let i = 0; i < 100 && await db.exists('sortbytitle:lock'); i++) await sleep(100)
+      assert.strictEqual(await db.get('sortbytitle'), '3.1.0')
       assert.strictEqual(await db.exists('sortbytitle:lock'), false)
+    })
+  })
+
+  describe('titles that a plugin shows differently', () => {
+    const hook = 'filter:topics.get'
+    // Takes out options in front of a title, like nodebb-plugin-rainbows.
+    const method = async (data) => {
+      data.topics.forEach((topic) => {
+        topic.title = topic.title.replace(/^\(.*?\)/, '')
+        if (topic.titleRaw !== undefined) topic.titleRaw = topic.titleRaw.replace(/^\(.*?\)/, '')
+      })
+      return data
+    }
+    const fails = async () => { throw new Error('a broken plugin') }
+    const post = async (cid, title, uid = adminUid) => (await topics.post({ uid, cid, title, content: 'some content here' })).topicData.tid
+
+    afterEach(() => {
+      plugins.hooks.unregister('test-titles', hook, method)
+      plugins.hooks.unregister('test-titles', hook, fails)
+    })
+
+    it('sort the way they are shown', async () => {
+      const { cid } = await categories.create({ name: 'Shown titles' })
+      const banana = await post(cid, 'Banana')
+      const apple = await post(cid, '(yellow)Apple')
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Banana', banana), lexMember('yellow Apple', apple)])
+
+      plugins.hooks.register('test-titles', { hook, method })
+      await reindex()
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Apple', apple), lexMember('Banana', banana)])
+
+      // Also when they are new, renamed or gone.
+      const cherry = await post(cid, '(red)Cherry')
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Apple', apple), lexMember('Banana', banana), lexMember('Cherry', cherry)])
+
+      await posts.edit({ uid: adminUid, pid: await topics.getTopicField(apple, 'mainPid'), title: '(red)Date', content: 'some content here' })
+      await sleep(100)
+      assert.deepStrictEqual((await list(cid, 'a_z')).map(Number), [banana, cherry, apple])
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Banana', banana), lexMember('Cherry', cherry), lexMember('Date', apple)])
+
+      await topics.purgePostsAndTopic(cherry, adminUid)
+      await sleep(100)
+      assert.deepStrictEqual((await list(cid, 'z_a')).map(Number), [apple, banana])
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Banana', banana), lexMember('Date', apple)])
+    })
+
+    it('sort as stored when a plugin fails to change them', async () => {
+      const { cid } = await categories.create({ name: 'Broken plugin' })
+      const banana = await post(cid, 'Banana')
+      const apple = await post(cid, 'Apple')
+
+      plugins.hooks.register('test-titles', { hook, method: fails })
+      await reindex()
+      assert.deepStrictEqual((await list(cid, 'a_z')).map(Number), [apple, banana])
     })
   })
 

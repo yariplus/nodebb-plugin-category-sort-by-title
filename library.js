@@ -4,6 +4,7 @@
 const nbbRequire = (globalThis.nodebb && globalThis.nodebb.require) || require.main.require
 
 const Categories   = nbbRequire('./src/categories')
+const Topics       = nbbRequire('./src/topics')
 const User         = nbbRequire('./src/user')
 const privileges   = nbbRequire('./src/privileges')
 const SocketAdmin  = nbbRequire('./src/socket.io/admin')
@@ -18,7 +19,7 @@ const nconf     = nbbRequire('nconf')
 const validator = nbbRequire('validator')
 
 // Bump to have every forum re-index its topics on the next start.
-const INDEX_VERSION = '3.0.2'
+const INDEX_VERSION = '3.1.0'
 
 const SORTS = { a_z: '[[category-sort-by-title:a-z]]', z_a: '[[category-sort-by-title:z-a]]' }
 
@@ -72,9 +73,35 @@ const deletedMember = tid => `${DELETED_KEY}00${tid}`
 // 4.14, `Topics.getTopicsFields` returns titles escaped, while the hooks for new
 // and edited topics get them as typed.
 async function getTopics (tids) {
+  // The titles take longer to load. Read the rest after them, so that a topic
+  // deleted or restored in the meantime isn't indexed as it was.
+  const titles = await getShownTitles(tids)
   const topics = await db.getObjectsFields(tids.map(tid => `topic:${tid}`), ['tid', 'cid', 'title', 'deleted'])
-  return topics.map(topic => (topic && topic.tid ? { ...topic, deleted: parseInt(topic.deleted, 10) === 1 } : null))
+  return topics.map(topic => (topic && topic.tid ? {
+    ...topic,
+    title: titles.get(String(topic.tid)) ?? topic.title,
+    deleted: parseInt(topic.deleted, 10) === 1,
+  } : null))
 }
+
+// Titles as they are in NodeBB's topic lists, by tid. Plugins change those with
+// `filter:topics.get`, for example to take out markup that would otherwise be
+// sorted by. NodeBB leaves out topics in disabled categories.
+async function getShownTitles (tids) {
+  try {
+    const topics = await Topics.getTopicsByTids(tids, { uid: 0 })
+    // Next to a titleRaw, on NodeBB before 4.14, the title is escaped.
+    return new Map(topics.filter(topic => topic && topic.title !== undefined).map(topic => (
+      [String(topic.tid), topic.titleRaw === undefined ? topic.title : unescapeTitle(topic.title)]
+    )))
+  } catch (err) {
+    // Better in the order of the stored titles than no list at all.
+    logError(err)
+    return new Map()
+  }
+}
+
+const unescapeTitle = title => validator.unescape(String(title || '')).replace(/&lsqb;/g, '[').replace(/&rsqb;/g, ']')
 
 const getTopic = async tid => (await getTopics([tid]))[0]
 
@@ -85,10 +112,11 @@ const getTopic = async tid => (await getTopics([tid]))[0]
 const memberOf = (topic, tid) => (topic && !topic.deleted ? lexMember(topic.title, tid) : deletedMember(tid))
 
 // The members a topic may have under a title that a hook gives, which NodeBB
-// before 4.14 escapes.
+// before 4.14 escapes. If a plugin shows the title differently these don't match,
+// and the member is removed the next time the category is read.
 const membersOfTitle = (title, tid) => [
   lexMember(title, tid),
-  lexMember(validator.unescape(String(title || '')).replace(/&lsqb;/g, '[').replace(/&rsqb;/g, ']'), tid),
+  lexMember(unescapeTitle(title), tid),
 ]
 
 // Members written before 3.0.0 were `<slug>:<tid>`. They are replaced by the
