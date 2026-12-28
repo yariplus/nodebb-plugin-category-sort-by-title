@@ -11,6 +11,7 @@ const db           = nbbRequire('./src/database')
 const routeHelpers = nbbRequire('./src/routes/helpers')
 const meta         = nbbRequire('./src/meta')
 const batch        = nbbRequire('./src/batch')
+const plugins      = nbbRequire('./src/plugins')
 const translator   = nbbRequire('./src/translator')
 
 const winston   = nbbRequire('winston')
@@ -73,8 +74,24 @@ const deletedMember = tid => `${DELETED_KEY}00${tid}`
 // and edited topics get them as typed.
 async function getTopics (tids) {
   const topics = await db.getObjectsFields(tids.map(tid => `topic:${tid}`), ['tid', 'cid', 'title', 'deleted'])
-  return topics.map(topic => (topic && topic.tid ? { ...topic, deleted: parseInt(topic.deleted, 10) === 1 } : null))
+  const titles = await getSortTitles(topics.map(topic => (topic ? topic.title : '')))
+  return topics.map((topic, index) => (topic && topic.tid ? { ...topic, title: titles[index], deleted: parseInt(topic.deleted, 10) === 1 } : null))
 }
+
+// Other plugins can sort titles by something else than what is stored: rainbows
+// leaves out the colours, which nobody sees in the list.
+const TITLES_HOOK = 'filter:category-sort-by-title.titles'
+
+async function getSortTitles (titles) {
+  if (!plugins.hooks.hasListeners(TITLES_HOOK)) return titles
+
+  const result = await plugins.hooks.fire(TITLES_HOOK, { titles: [...titles] })
+  return result.titles
+}
+
+// What the index was made with. Turning a plugin that changes titles on or off
+// takes a restart, and then has the forum re-indexed.
+const indexVersion = () => (plugins.hooks.hasListeners(TITLES_HOOK) ? `${INDEX_VERSION}+titles` : INDEX_VERSION)
 
 const getTopic = async tid => (await getTopics([tid]))[0]
 
@@ -86,10 +103,10 @@ const memberOf = (topic, tid) => (topic && !topic.deleted ? lexMember(topic.titl
 
 // The members a topic may have under a title that a hook gives, which NodeBB
 // before 4.14 escapes.
-const membersOfTitle = (title, tid) => [
-  lexMember(title, tid),
-  lexMember(validator.unescape(String(title || '')).replace(/&lsqb;/g, '[').replace(/&rsqb;/g, ']'), tid),
-]
+async function membersOfTitle (title, tid) {
+  const titles = [title, validator.unescape(String(title || '')).replace(/&lsqb;/g, '[').replace(/&rsqb;/g, ']')]
+  return (await getSortTitles(titles)).map(title => lexMember(title, tid))
+}
 
 // Members written before 3.0.0 were `<slug>:<tid>`. They are replaced by the
 // re-index on the first start, or as soon as someone opens their category. The
@@ -179,7 +196,7 @@ const REINDEX_RUNNING = '[[category-sort-by-title:admin.reindex-running]]'
 const LOCK_KEY = 'sortbytitle:lock'
 
 async function reindexIfOutdated () {
-  if (await db.get('sortbytitle') === INDEX_VERSION) return
+  if (await db.get('sortbytitle') === indexVersion()) return
 
   try {
     await reindex()
@@ -709,7 +726,7 @@ async function runReindex () {
     removed += result.removed
   }
 
-  await db.set('sortbytitle', INDEX_VERSION)
+  await db.set('sortbytitle', indexVersion())
   // Left over from versions before 2.0.0.
   await db.delete('sortbytitle:purged')
 
@@ -751,7 +768,7 @@ async function updateTopic (tid, { oldTitle, fromCid } = {}) {
   if (isSortable(fromCid)) cids.push(String(fromCid))
 
   const old = [lexMember(topic.title, tid), deletedMember(tid)]
-  if (oldTitle !== undefined) old.push(...membersOfTitle(oldTitle, tid))
+  if (oldTitle !== undefined) old.push(...await membersOfTitle(oldTitle, tid))
 
   await syncTopic(tid, [...new Set(cids)], topic, old)
 }
@@ -761,7 +778,7 @@ async function updateTopic (tid, { oldTitle, fromCid } = {}) {
 exports.topicsPurge = async ({ topics }) => {
   await Promise.all((topics || [])
     .filter(topic => topic && topic.tid && isSortable(topic.cid))
-    .map(topic => removeMembers(lexSet(topic.cid), [...membersOfTitle(topic.title, topic.tid), deletedMember(topic.tid)])))
+    .map(async topic => removeMembers(lexSet(topic.cid), [...await membersOfTitle(topic.title, topic.tid), deletedMember(topic.tid)])))
 }
 
 exports.categoryDelete = async ({ cid }) => {

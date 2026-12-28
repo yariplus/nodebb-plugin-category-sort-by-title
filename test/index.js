@@ -1001,6 +1001,35 @@ describe('nodebb-plugin-category-sort-by-title', () => {
     })
   })
 
+  describe('titles changed by another plugin', () => {
+    const hook = 'filter:category-sort-by-title.titles'
+    const method = async data => ({ titles: data.titles.map(title => String(title).replace(/^\(.*?\)/, '')) })
+
+    after(() => plugins.hooks.unregister('test-titles', hook, method))
+
+    it('are sorted as that plugin says, also after a rename or purge', async () => {
+      const { cid } = await categories.create({ name: 'Other titles' })
+      const post = async title => (await topics.post({ uid: adminUid, cid, title, content: 'some content here' })).topicData.tid
+      const tids = {}
+      for (const title of ['Banana', '(yellow)Apple', 'Cherry']) tids[title] = await post(title)
+      await library._internals.reindex()
+      assert.strictEqual(await db.get('sortbytitle'), '3.0.2')
+      assert.deepStrictEqual(await titlesOf(await list(cid, 'a_z')), ['Banana', 'Cherry', '(yellow)Apple'])
+
+      // As when the forum starts with that plugin on for the first time.
+      plugins.hooks.register('test-titles', { hook, method })
+      await library._internals.reindexIfOutdated()
+      assert.strictEqual(await db.get('sortbytitle'), '3.0.2+titles')
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Apple', tids['(yellow)Apple']), lexMember('Banana', tids.Banana), lexMember('Cherry', tids.Cherry)])
+
+      await posts.edit({ uid: adminUid, pid: await topics.getTopicField(tids['(yellow)Apple'], 'mainPid'), title: '(red)Date', content: 'some content here' })
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Banana', tids.Banana), lexMember('Cherry', tids.Cherry), lexMember('Date', tids['(yellow)Apple'])])
+
+      await topics.purgePostsAndTopic(tids['(yellow)Apple'], adminUid)
+      assert.deepStrictEqual(await indexOf(cid), [lexMember('Banana', tids.Banana), lexMember('Cherry', tids.Cherry)])
+    })
+  })
+
   describe('sort menu', () => {
     it('marks the title sort as selected', async () => {
       const { templateData } = await library.categoryBuild({ req: { query: { sort: 'z_a' } }, templateData: {} })
