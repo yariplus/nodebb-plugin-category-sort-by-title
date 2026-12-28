@@ -999,7 +999,8 @@ describe('nodebb-plugin-category-sort-by-title', () => {
       await library._internals.reindexIfOutdated()
       assert.strictEqual(await db.get('sortbytitle'), '2.0.0')
 
-      await sleep(500)
+      // How long the re-index takes depends on the machine.
+      for (let i = 0; i < 100 && await db.exists('sortbytitle:lock'); i++) await sleep(100)
       assert.strictEqual(await db.get('sortbytitle'), '3.1.0')
       assert.strictEqual(await db.exists('sortbytitle:lock'), false)
     })
